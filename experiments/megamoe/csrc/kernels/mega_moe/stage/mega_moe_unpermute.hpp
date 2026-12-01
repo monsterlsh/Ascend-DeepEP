@@ -331,11 +331,13 @@ __aicore__ inline void AccumulateSharedExpertForToken(const MoeStageCommonConfig
             static_cast<uint64_t>(sharedExpertIdx) * sharedExpertStride,
         tokenGroupIndex);
 #ifdef DEEPEP_MEGAMOE_ROCE
-    const auto sharedPolicy = SelectSharedExpertPolicy(params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4,
-                                                       common.sharedExpertNum, common.tokenNum, params.tilingData->sharedFp8);
+    const auto sharedPolicy = SelectSharedExpertPolicy(
+        params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && common.activationFactor != ACTIVATION_N_SINGLE,
+        common.sharedExpertNum, common.tokenNum, params.tilingData->sharedFp8);
 #else
-    const auto sharedPolicy = SelectSharedExpertPolicy(params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4,
-                                                       common.sharedExpertNum, common.tokenNum);
+    const auto sharedPolicy = SelectSharedExpertPolicyForActivation(
+        params.tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4,
+        common.activationFactor == ACTIVATION_N_SINGLE, common.sharedExpertNum, common.tokenNum);
 #endif
     uint32_t gmm2NTilesPerGroup = Ops::Base::CeilDiv(common.tokenHiddenDim, sharedPolicy.gmm2TileN);
 #ifdef DEEPEP_EP32_BS96

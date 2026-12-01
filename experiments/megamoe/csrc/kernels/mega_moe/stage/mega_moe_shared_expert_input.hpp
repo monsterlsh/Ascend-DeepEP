@@ -1,4 +1,4 @@
-// Copyright (c) 2026, Lu Lu
+﻿// Copyright (c) 2026, Lu Lu
 // Modified by SimpleBright_Man 2026
 
 #ifndef MEGA_MOE_SHARED_EXPERT_INPUT_H

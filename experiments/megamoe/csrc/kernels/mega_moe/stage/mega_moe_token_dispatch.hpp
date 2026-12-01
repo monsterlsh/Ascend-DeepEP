@@ -11,12 +11,12 @@
  */
 
 #include "kernels/mega_moe_common/common/mega_moe_utils.hpp"
-#include "../common/mega_moe_peer_rows.hpp"
+#include "kernels/mega_moe_common/common/mega_moe_peer_rows.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
 #include "kernels/mega_moe_ep32/common/mega_moe_roce.hpp"
 #endif
 #include "mega_moe_token_quant.hpp"
-#include "mega_moe_count_arrival.hpp"
+#include "kernels/mega_moe_common/stage/mega_moe_count_arrival.hpp"
 #ifdef DEEPEP_MEGAMOE_ROCE
 #include "kernels/mega_moe_ep32/stage/mega_moe_gateway_readiness.hpp"
 #include "kernels/mega_moe_ep32/stage/mega_moe_route_histogram.hpp"
@@ -37,6 +37,10 @@ struct TokenDispatchConfig {
     uint32_t quantScaleAlignBytes;
     uint32_t quantTokenScaleAlignBytes;
     uint32_t ranksPerNode;
+#ifndef DEEPEP_MEGAMOE_ROCE
+    uint32_t partialWeightRowPrefixBytes;
+#endif
+    WaveRowMapping waveMapping{};
 };
 
 template <typename ActivationType>
@@ -54,6 +58,7 @@ struct TokenDispatchScratch {
     LocalTensor<int32_t> cumsumInfoTensor;
     // Contiguous runtime-sized ring. A slot view is built from this UB base on demand.
     uint32_t copyTmpBaseAddr;
+    uint32_t ubEndBytes = 0U;
     LocalTensor<int32_t> metaInfoTensor;
     LocalTensor<int32_t> expertTokenNumsOutTensor;
     int64_t revTokenElemCnt;
@@ -177,6 +182,10 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
     const auto* input = params.peermemInfo.quantTokenScalePtr;
 #endif
     uint64_t quantWinOffset = input - params.peermemInfo.rankSyncInWorldPtr;
+#ifndef DEEPEP_MEGAMOE_ROCE
+    const bool readWeightPrefix = params.tilingData->epWorldSize == 16U && params.tilingData->topkWeightsPrefetch &&
+                                  params.tilingData->topK > ALIGN_32 / sizeof(float);
+#endif
     return {.maxOutputSize = params.tilingData->maxOutputSize,
             .bufferConfig = params.tilingData->dispatchBufferConfig,
             .routeIndexAlignSize = static_cast<uint64_t>(CalcDispatchRouteIndexAlignSize(params.tilingData)),
@@ -184,24 +193,30 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
             .quantTokenAlignBytes = quantProcessConfig.quantTokenAlignBytes,
             .quantScaleAlignBytes = quantProcessConfig.quantScaleAlignBytes,
             .quantTokenScaleAlignBytes = quantProcessConfig.quantTokenScaleAlignBytes,
-            .ranksPerNode = params.tilingData->dispatchRanksPerNode};
+            .ranksPerNode = params.tilingData->dispatchRanksPerNode,
+#ifndef DEEPEP_MEGAMOE_ROCE
+            .partialWeightRowPrefixBytes =
+                readWeightPrefix ? quantProcessConfig.quantTokenAlignBytes + quantProcessConfig.quantScaleAlignBytes : 0U,
+#endif
+    };
 }
 
 template <typename ActivationType>
-__aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenDispatchConfig& context,
-                                                                    const TokenDispatchScratch<ActivationType>& scratch,
-                                                                    int32_t bufferIdx)
+__aicore__ inline LocalTensor<uint8_t> GetDispatchCopyBuffer(const TokenDispatchConfig& context,
+                                                           const TokenDispatchScratch<ActivationType>& scratch,
+                                                           int32_t bufferIdx)
 {
+    // Records and their field offsets are measured in bytes.
 #ifdef DEEPEP_MEGAMOE_ROCE
-    return LocalTensor<ActivationType>(
+    return LocalTensor<uint8_t>(
         TPosition::VECCALC,
         scratch.copyTmpBaseAddr + static_cast<uint32_t>(bufferIdx) * context.bufferConfig.copyBufferBytes,
-        context.bufferConfig.copyBufferBytes / sizeof(ActivationType));
+        context.bufferConfig.copyBufferBytes);
 #else
-    return LocalTensor<ActivationType>(
+    return LocalTensor<uint8_t>(
         TPosition::VECCALC,
         scratch.copyTmpBaseAddr + static_cast<uint32_t>(bufferIdx) * context.quantTokenScaleAlignBytes,
-        context.quantTokenScaleAlignBytes / sizeof(ActivationType));
+        context.quantTokenScaleAlignBytes);
 #endif
 }
 
@@ -210,7 +225,7 @@ template <bool IsBufferReuse, bool TopkWeightsPrefetch, typename ActivationType>
 __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& context, const Params& params,
                                                      TokenDispatchScratch<ActivationType>& scratch, int32_t bufferIdx,
                                                      int32_t topkIndex, int32_t remoteRankIdx,
-                                                     GlobalTensor<ActivationType>& remoteRankGlobalTensor,
+                                                     GlobalTensor<uint8_t>& remoteRankGlobalTensor,
                                                      GM_ADDR packetPayload)
 {
 #else
@@ -218,12 +233,14 @@ template <bool IsBufferReuse, bool TopkWeightsPrefetch, typename ActivationType>
 __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& context, const Params& params,
                                                      TokenDispatchScratch<ActivationType>& scratch, int32_t bufferIdx,
                                                      int32_t topkIndex, int32_t remoteRankIdx,
-                                                     GlobalTensor<ActivationType>& remoteRankGlobalTensor)
+                                                     GlobalTensor<uint8_t>& remoteRankGlobalTensor)
 {
 #endif
     TEventID eventId = static_cast<TEventID>(bufferIdx);
-    LocalTensor<ActivationType> copyTmpTensor = GetDispatchCopyBuffer(context, scratch, bufferIdx);
-    int32_t tokenIndex = topkIndex / static_cast<int32_t>(params.tilingData->topK);
+    auto copyTmpTensor = GetDispatchCopyBuffer(context, scratch, bufferIdx);
+    const int32_t topK = static_cast<int32_t>(params.tilingData->topK);
+    const int32_t tokenIndex = topkIndex / topK;
+    const int32_t topkSlot = topkIndex % topK;
     if constexpr (IsBufferReuse) {
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
     }
@@ -238,11 +255,22 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
         const uint32_t rowOffset = tokenIndex * packets * RAIL_PACKET_BYTES;
         DataCopy(copyTmpTensor, remoteRankGlobalTensor[rowOffset],
                  DataCopyParams{static_cast<uint16_t>(packets), 15U, 1U, 0U});
-    } else
-#endif
-    {
+    } else {
         DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.quantTokenScaleAlignBytes);
     }
+#else
+    uint32_t copyBytes = context.quantTokenScaleAlignBytes;
+    if constexpr (TopkWeightsPrefetch) {
+        if (context.partialWeightRowPrefixBytes != 0U) {
+            // The consumer reads one FP32 weight. Keep the full row stride and
+            // stop this DMA at the 32-byte block containing the selected slot.
+            constexpr uint32_t weightsPerBlock = ALIGN_32 / sizeof(float);
+            const uint32_t weightBlocks = static_cast<uint32_t>(topkSlot) / weightsPerBlock + 1U;
+            copyBytes = context.partialWeightRowPrefixBytes + weightBlocks * ALIGN_32;
+        }
+    }
+    DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], copyBytes);
+#endif
 #endif
     SetFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
 
@@ -251,8 +279,7 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     }
     scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(RANK_ID, remoteRankIdx);
     scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(TOKEN_ID, tokenIndex);
-    scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(
-        TOPK_INDEX, topkIndex % static_cast<int32_t>(params.tilingData->topK));
+    scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(TOPK_INDEX, topkSlot);
 #ifdef DEEPEP_EP32_DIRECT96
     scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(
         Direct96::returnWord, Direct96::PackReturn(remoteRankIdx, topkIndex));
@@ -282,25 +309,34 @@ __aicore__ inline void StorePulledField(GlobalTensor<T> dst, LocalTensor<T> src,
     DataCopyPad(dst, src, {1, static_cast<uint16_t>(elements * sizeof(T)), 0U, 0U, 0U});
 }
 
-// copyIdx 是 workspace 绝对行号；待写行可能来自上一个 peer，不能再读取已复用的 route-index 缓冲。
+// copyIdx 是逻辑 workspace 绝对行号，经 waveMapping 转换为物理槽内行号；
+// 待写行可能来自上一个 peer，不能再读取已复用的 route-index 缓冲。
 template <typename ActivationType, typename QuantScaleType, bool TopkWeightsPrefetch>
 __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& context, const Params& params,
                                                      TokenDispatchScratch<ActivationType>& scratch, int32_t bufferIdx,
                                                      int32_t copyIdx)
 {
-    GlobalTensor<ActivationType> tokenRevGlobalTensor;
+    GlobalTensor<uint8_t> tokenRevGlobalTensor;
     GlobalTensor<QuantScaleType> scaleRevGlobalTensor;
     GlobalTensor<int32_t> metaInfoGlobalTensor;
-    tokenRevGlobalTensor.SetGlobalBuffer(
-        reinterpret_cast<__gm__ ActivationType*>(params.workspaceInfo.dispatchRevDataPtr));
+    tokenRevGlobalTensor.SetGlobalBuffer(params.workspaceInfo.dispatchRevDataPtr);
     scaleRevGlobalTensor.SetGlobalBuffer(
         reinterpret_cast<__gm__ QuantScaleType*>(params.workspaceInfo.dispatchRevScalePtr));
     metaInfoGlobalTensor.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr));
     TEventID eventId = static_cast<TEventID>(bufferIdx);
+    const uint64_t storageCopyIdx = MapWaveRow(context.waveMapping, static_cast<uint64_t>(copyIdx));
     WaitFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
-    LocalTensor<ActivationType> tokenScaleBuffer = GetDispatchCopyBuffer(context, scratch, bufferIdx);
+    auto tokenScaleBuffer = GetDispatchCopyBuffer(context, scratch, bufferIdx);
     LocalTensor<QuantScaleType> scaleBuffer =
         tokenScaleBuffer[context.quantTokenAlignBytes].template ReinterpretCast<QuantScaleType>();
+    const uint32_t tokenBytes = scratch.revTokenElemCnt * sizeof(ActivationType);
+#ifndef DEEPEP_MEGAMOE_ROCE
+    // MTE3 can write the payload while the scalar pipe extracts the route weight.
+    DataCopyPad(tokenRevGlobalTensor[storageCopyIdx * tokenBytes], tokenScaleBuffer,
+                DataCopyExtParams{1, tokenBytes, 0U, 0U, 0U});
+    DataCopyPad(scaleRevGlobalTensor[storageCopyIdx * scratch.revScaleElemCnt], scaleBuffer,
+                {1, static_cast<uint16_t>(scratch.revScaleElemCnt * sizeof(QuantScaleType)), 0U, 0U, 0U});
+#endif
     if constexpr (TopkWeightsPrefetch) {
         WaitFlag<AscendC::HardEvent::MTE2_S>(eventId);
         uint32_t weightOffsetInUb = context.quantTokenAlignBytes + context.quantScaleAlignBytes;
@@ -310,12 +346,13 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
         scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(WEIGHT_INDEX, weightBits);
         SetFlag<AscendC::HardEvent::S_MTE3>(eventId);
     }
-    StorePulledField<false>(tokenRevGlobalTensor[copyIdx * scratch.revTokenElemCnt], tokenScaleBuffer,
-                            scratch.revTokenElemCnt);
-    StorePulledField<true>(scaleRevGlobalTensor[copyIdx * scratch.revScaleElemCnt], scaleBuffer,
+#ifdef DEEPEP_MEGAMOE_ROCE
+    StorePulledField<false>(tokenRevGlobalTensor[storageCopyIdx * tokenBytes], tokenScaleBuffer, tokenBytes);
+    StorePulledField<true>(scaleRevGlobalTensor[storageCopyIdx * scratch.revScaleElemCnt], scaleBuffer,
                            scratch.revScaleElemCnt);
+#endif
     WaitFlag<AscendC::HardEvent::S_MTE3>(eventId);
-    DataCopy(metaInfoGlobalTensor[copyIdx * INT32_PER_256B], scratch.metaInfoTensor[bufferIdx * INT32_PER_256B],
+    DataCopy(metaInfoGlobalTensor[storageCopyIdx * INT32_PER_256B], scratch.metaInfoTensor[bufferIdx * INT32_PER_256B],
              INT32_PER_256B);
     SetFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
     SetFlag<AscendC::HardEvent::MTE3_S>(eventId);
@@ -350,7 +387,7 @@ __aicore__ inline void ProgressPushedRow(const TokenDispatchConfig& context, con
     const uint32_t token = row.route / p.tilingData->topK, seq = p.tilingData->hierarchicalSequence;
     const bool self = row.source == q.pushRank, direct = row.source == HierarchicalGateway(q.pushRank);
 #endif
-    auto buf = GetDispatchCopyBuffer(context, scratch, slot).template ReinterpretCast<uint8_t>();
+    auto buf = GetDispatchCopyBuffer(context, scratch, slot);
     if (!(q.reading & bit)) {
 #ifdef DEEPEP_EP32_DIRECT96
         auto* src = input.data;
@@ -494,7 +531,7 @@ __aicore__ inline void IssueDispatchRow(const TokenDispatchConfig& context, cons
                                         const DispatchRow& row)
 {
     int32_t bufferCount = context.bufferConfig.bufferCount;
-    GlobalTensor<ActivationType> remoteRankGlobalTensor;
+    GlobalTensor<uint8_t> remoteRankGlobalTensor;
     GM_ADDR payload;
     GM_ADDR packetPayload = nullptr;
 #ifdef DEEPEP_EP32_NATIVE
@@ -507,7 +544,7 @@ __aicore__ inline void IssueDispatchRow(const TokenDispatchConfig& context, cons
     } else {
         payload = winRankAddr[row.source] + context.quantWinOffset;
     }
-    remoteRankGlobalTensor.SetGlobalBuffer(reinterpret_cast<__gm__ ActivationType*>(payload));
+    remoteRankGlobalTensor.SetGlobalBuffer(payload);
     if (bufferCount == 1 && progress.pendingRow >= 0) {
         StoreDispatchTokenAndMetaInfo<ActivationType, QuantScaleType, TopkWeightsPrefetch>(context, params, scratch, 0,
                                                                                            progress.pendingRow);
@@ -553,9 +590,8 @@ __aicore__ inline void CopyTokensAndMetaForDispatch(const TokenDispatchConfig& c
     const MegaMoeDispatchBufferConfig& bufferConfig = context.bufferConfig;
     int32_t bufferCount = bufferConfig.bufferCount;
 
-    GlobalTensor<ActivationType> remoteRankGlobalTensor;
-    remoteRankGlobalTensor.SetGlobalBuffer(
-        reinterpret_cast<__gm__ ActivationType*>(winRankAddr[remoteRankIdx] + context.quantWinOffset));
+    GlobalTensor<uint8_t> remoteRankGlobalTensor;
+    remoteRankGlobalTensor.SetGlobalBuffer(winRankAddr[remoteRankIdx] + context.quantWinOffset);
     for (int32_t issueIdx = 0; issueIdx < copyNum; ++issueIdx) {
         // 单槽没有读写重叠空间，必须先写出；否则 reuse 会等一个尚未发布的 MTE3 事件。
         if (bufferCount == 1 && progress.pendingRow >= 0) {
@@ -1272,11 +1308,13 @@ __aicore__ inline void DispatchPeerBalancedRows(const TokenDispatchConfig& conte
  */
 template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch,
           bool PeerBalanced = false>
-__aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
+__aicore__ inline void DispatchTokenRange(TokenDispatchConfig context, const MoeStageCommonConfig& common,
                                           const BlockJobContext& blockJob, const MoeSyncWorkspaceLayout& syncLayout,
                                           const Params& params, GM_ADDR* winRankAddr,
-                                          TokenDispatchScratch<ActivationType>& scratch, const ExpertTokenRange& range)
+                                          TokenDispatchScratch<ActivationType>& scratch, const ExpertTokenRange& range,
+                                          WaveRowMapping waveMapping = {})
 {
+    context.waveMapping = waveMapping;
     if constexpr (g_coreType == AIC) {
         return;
     }

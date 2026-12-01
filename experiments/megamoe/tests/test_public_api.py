@@ -160,7 +160,7 @@ def backend(monkeypatch):
     monkeypatch.setattr(api, "require_native", lambda _: SimpleNamespace(megamoe_workspace_address=lambda _: 4096))
 
     class Runtime:
-        def __init__(self, group, capacity, timeout, *, backend="mte"):
+        def __init__(self, group, capacity, timeout, *, backend="mte", windowed=False):
             self.device, self.stream, self.native = 0, stream, SimpleNamespace(capacity=capacity)
             self.backend = backend
             self.closed = False
@@ -192,6 +192,10 @@ def backend(monkeypatch):
             capacity,
             backend="mte",
             topk_weights_type=0,
+            activation="swiglu",
+            mma_type="",
+            windowed=False,
+            timeout_seconds=120,
         ):
             self.bs, self.workspace_bytes = example.shape[0], 4096
             self.backend = backend
@@ -248,7 +252,7 @@ def backend(monkeypatch):
                 timer.data[-1] = generation
             return output, Tensor(np.arange(self.local_experts) + 2, "int32")
 
-    def buffer_size(*args, backend="mte", topk_weights_type=0):
+    def buffer_size(*args, backend="mte", topk_weights_type=0, mma_type="", windowed=False):
         events.append(("buffer_size", args, backend))
         return 2 << 20
 
@@ -338,10 +342,10 @@ def test_public_workflow_output_stats_timer_and_preparation_reuse(backend, bf16)
     assert b.topk_idx.shape == (17, 2) and b.topk_idx.dtype == "int64"
     assert b.topk_weights.shape == (17, 2) and b.topk_weights.dtype == "float32"
     assert not hasattr(b, "allocate_inputs")
-    assert not hasattr(b, "prepare")
-    assert not hasattr(b, "validate_inputs")
-    assert not hasattr(b, "workspace_bytes")
-    assert not hasattr(b, "symmetric_buffer_bytes")
+    assert b.prepare(17) is b
+    b.validate_inputs(17)
+    assert b.workspace_bytes == 4096
+    assert b.symmetric_buffer_bytes == b.num_bytes
     assert b.num_bytes == 2 << 20
     x = Tensor(np.ones((17, 1024)), "bfloat16") if bf16 else None
     y, stats = Tensor(np.zeros((17, 1024)), "bfloat16"), Tensor([7, 11], "int32")
@@ -380,7 +384,7 @@ def test_output_and_stats_aliases_rejected_before_launch(backend):
 def test_symm_buffer_base_reuses_runtime(backend):
     import inspect
 
-    assert "timeout" not in inspect.signature(api.SymmBuffer).parameters
+    assert inspect.signature(api.SymmBuffer).parameters["timeout"].default == 120
     base = backend.buffer
     y_base = Tensor(np.zeros((17, 1024)), "bfloat16")
     api.fp8_fp4_mega_moe(y_base, *weights(), base)
@@ -452,7 +456,7 @@ def test_fp4_and_packed_e8m0_are_reinterpreted_without_numeric_cast(backend, dty
 def test_shared_2d_preparation_retains_planar_weights_and_int16_scales(backend):
     import inspect
 
-    assert "shared" not in inspect.signature(api.transform_weights_for_mega_moe).parameters
+    assert inspect.signature(api.transform_weights_for_mega_moe).parameters["shared"].default is False
     raw_fp4 = np.arange(512 * 64, dtype=np.uint8).reshape(512, 64)
     sf_bytes = np.arange(512 * 4, dtype=np.uint8).reshape(512, 4)
     sf_i16 = sf_bytes.view(np.int16)
@@ -587,7 +591,7 @@ def test_urma_forwards_routed_and_shared_address_tables_without_stacking(backend
 @pytest.mark.parametrize("bf16", [False, True])
 def test_routed_layout_switches_with_actual_bs_without_hot_path_cast(backend, bf16):
     b = backend.buffer
-    b.num_max_tokens_per_rank = 4096
+    b.num_max_tokens_per_rank = b._native_capacity = 4096
     b.x = Tensor(np.zeros((4096, 1024)), "float8_e4m3fn")
     b.x_sf = Tensor(np.zeros((4096, 16)), "int16")
     b.topk_idx = Tensor(np.tile([0, 1], (4096, 1)), "int64")

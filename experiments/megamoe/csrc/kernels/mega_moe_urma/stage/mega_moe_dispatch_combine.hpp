@@ -114,6 +114,13 @@ __aicore__ inline bool UseMultiQp(const Arguments& a)
 // per turn. No blocking PeerStart/PackReady wait and no per-CV quiet.
 template <class S>
 class CooperativePeer {
+    // EP32 has two independent peer streams per AIV1. Each uses at most
+    // kWindowPeerChunks counters in each of the existing persistent arrays.
+    static constexpr uint32_t kCounterCount = S::kEp == kMaxWorld ? kWindowPeerChunks : kMaxPeerChunks;
+    __aicore__ static inline uint32_t CounterOffset(uint32_t owner)
+    {
+        return S::kEp == kMaxWorld && owner >= CommunicationWorkers<S>() ? kWindowPeerChunks * sizeof(uint32_t) : 0U;
+    }
 public:
     __aicore__ CooperativePeer(Arguments& a, uint32_t core, Timer& timer, DispatchReceiveObserver& observer)
         : a_(a),
@@ -122,13 +129,13 @@ public:
           dispatchObserver_(observer),
           multiQp_(UseMultiQp<S>(a)),
           qpsPerPeer_(multiQp_ ? Ep4DirectQpsPerPeer<S>() : 1U),
-          active_(core < qpsPerPeer_ * CommunicationWorkers<S>()),
-          qpIdx_(active_ ? (core / CommunicationWorkers<S>()) : 0U),
+          active_(core < qpsPerPeer_ * (S::kEp - 1U)),
+          qpIdx_(active_ ? (core / (S::kEp - 1U)) : 0U),
           secondary_(active_ && qpIdx_ > 0U),
-          peerOrd_(active_ ? (core % CommunicationWorkers<S>()) : 0U),
+          peerOrd_(active_ ? (core % (S::kEp - 1U)) : 0U),
           peer_(active_ ? PeerForOwner(a.config.rank, peerOrd_) : 0U),
-          submitted_(TPosition::VECCALC, CooperativeUb::submitted, kMaxPeerChunks),
-          selfCounts_(TPosition::VECCALC, CooperativeUb::selfCounts, kMaxPeerChunks)
+          submitted_(TPosition::VECCALC, CooperativeUb::submitted + CounterOffset(core), kCounterCount),
+          selfCounts_(TPosition::VECCALC, CooperativeUb::selfCounts + CounterOffset(core), kCounterCount)
     {
         dispatchCount_ = active_ ? RuntimeSendCvCount<S>(a, peer_) : 0U;
         useDirectUrma_ = active_ && a.directUrmaChannels != 0U;
@@ -163,7 +170,6 @@ public:
     __aicore__ inline bool TryDispatch(PackBatch<S>& pack, bool packDone)
     {
         if (!active_ || !TryStart() || DispatchDone()) return false;
-        auto* symmetric = reinterpret_cast<__gm__ uint8_t*>(a_.symmetric);
         if (a_.sharedExperts && a_.config.bs < 4096U && !sharedHeadReady_) {
             sharedHeadReady_ = ReadGmByPassDCache(LocalCompletionFlag(a_, kLocalFlagSharedGmm1Done)) ==
                                static_cast<int32_t>(S::kCubeCores);
@@ -173,6 +179,9 @@ public:
         const Chunk c = RuntimeSendChunk<S>(a_, peer_, nextDispatch_);
         pack.FlushReady();
         if (ReadGmByPassDCache(PackReadyFlag(a_, peer_, c.cv)) < static_cast<int32_t>(c.rows)) return false;
+        // The window transports borrow event 7. Pack can still own that event
+        // for an inverse-index DMA even after a peer's CV is available.
+        if (a_.config.windowedTransport) pack.Close();
         // Retain S1's 1/1/2/4/8 ramp and merged-batch startup limit. Bound a
         // cooperative turn to eight CVs so FIX consumption gets a fair chance.
         const bool unrestricted = packDone && (sharedHeadReady_ || a_.config.bs >= 4096U);
@@ -216,20 +225,20 @@ public:
             timer_.TraceEnd(TraceEvent::DispatchPublish, start, m);
         } else {
             auto start = timer_.TraceBegin();
-            Put(symmetric, a_.config.receiveXOffset + c.remoteRow * S::kHidden,
+            Put(a_, a_.config.receiveXOffset + c.remoteRow * S::kHidden,
                 reinterpret_cast<__gm__ uint8_t*>(a_.expandedX + c.localRow * S::kHidden),
                 static_cast<uint32_t>(m.bytes), peer_);
             timer_.TraceEnd(TraceEvent::DispatchPutX, start, m);
             m.bytes = uint64_t(rows) * scales;
             start = timer_.TraceBegin();
-            Put(symmetric, a_.config.receiveScaleOffset + c.remoteRow * scales,
+            Put(a_, a_.config.receiveScaleOffset + c.remoteRow * scales,
                 reinterpret_cast<__gm__ uint8_t*>(a_.expandedScale + c.localRow * scales),
                 static_cast<uint32_t>(m.bytes), peer_);
             timer_.TraceEnd(TraceEvent::DispatchPutScale, start, m);
             m.bytes = 0;
             start = timer_.TraceBegin();
             for (uint32_t cv = c.cv; cv < c.cv + count; ++cv)
-                PublishOrdered(symmetric,
+                PublishOrdered(a_,
                                a_.config.dispatchReadyOffset +
                                    (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + cv) * kFlagBytes,
                                peer_, a_.config.epoch);
@@ -298,7 +307,7 @@ public:
                     lane_.WriteWqe(PeerPhaseSlot<S>(a_, 1U, a_.config.rank), epochSlot_, sizeof(uint64_t), true, true);
                     lane_.Commit();
                 } else {
-                    PublishOrdered(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
+                    PublishOrdered(a_,
                                    PeerPhaseSlot<S>(a_, 1U, a_.config.rank), peer_, a_.config.epoch);
                 }
                 TraceMeta m;
@@ -383,7 +392,7 @@ private:
             selfRemaining_ = 0U;
             nextSelf_ = core_;
             for (uint32_t i = 0; i < selfCount_; ++i) selfCounts_.SetValue(i, 0U);
-            for (uint32_t i = core_; i < selfCount_; i += CommunicationWorkers<S>()) ++selfRemaining_;
+            for (uint32_t i = core_; i < selfCount_; i += S::kEp - 1U) ++selfRemaining_;
         } else {
             selfBegin_ = 0U;
             selfCount_ = 0U;
@@ -444,7 +453,7 @@ private:
                 lane_.Commit();
                 PollSlotCompletions();
             } else {
-                Put(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
+                Put(a_,
                     a_.config.returnYOffset + (c.remoteRow + sent) * S::kHidden * 2U,
                     reinterpret_cast<__gm__ uint8_t*>(a_.gmm2Output + (c.localRow + sent) * S::kHidden * 2U),
                     static_cast<uint32_t>(m.bytes), peer_);
@@ -455,7 +464,7 @@ private:
                 if (sent == c.rows) {
                     start = timer_.TraceBegin();
                     m.bytes = 0U;
-                    PublishOrdered(reinterpret_cast<__gm__ uint8_t*>(a_.symmetric),
+                    PublishOrdered(a_,
                                    a_.config.combineReadyOffset +
                                        (uint64_t(a_.config.rank) * a_.config.maxPeerChunks + c.cv) * kFlagBytes,
                                    peer_, a_.config.epoch);
@@ -471,7 +480,7 @@ private:
     __aicore__ inline bool TrySelf()
     {
         if (!selfRemaining_) return false;
-        const uint32_t workers = CommunicationWorkers<S>();
+        const uint32_t workers = S::kEp - 1U;
         const uint32_t owned = (selfCount_ - 1U - core_) / workers + 1U;
         for (uint32_t skipped = 0; skipped < owned; ++skipped) {
             const uint32_t j = nextSelf_;
@@ -523,7 +532,13 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
     RoutedCompletionConsumer<S> completion(a, core);
     completion.Init();  // even zero-task AICs need the single credit
     PackBatch<S> pack(a, timer);
-    CooperativePeer<S> peer(a, core, timer, incoming.dispatch);
+    constexpr bool dual = S::kEp == kMaxWorld;
+    const uint32_t second = PeerOwnerForSlot(S::kEp, core, 1U);
+    CooperativePeer<S> peer(a, dual ? incoming.owner : core, timer, incoming.dispatch);
+    // Non-windowed specializations retain their original single-peer schedule.
+    SharedIncoming<S> extraIncoming{a, second};
+    if constexpr (dual) extraIncoming.dispatch.Init(timer);
+    CooperativePeer<S> extra(a, dual ? second : UINT32_MAX, timer, extraIncoming.dispatch);
     SharedActivationState<S> shared(a, core, timer);
     if (!peer.Active()) timer.CoarseBegin(CoarsePhase::Activation);
     UbRoutedActivation activation;
@@ -546,6 +561,7 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
         }
         // Prioritize fast non-blocking Dispatch WQE submission before each Pack quantum.
         if (peer.Active()) progress = peer.TryDispatch(pack, packDone) || progress;
+        if constexpr (dual) progress = extra.TryDispatch(pack, packDone) || progress;
         // A bounded Pack quantum each turn, never a Pack-until-empty loop.
         if (!packDone && nextPack < a.config.packRoundCount) {
             if (offloadCommPack)
@@ -575,6 +591,10 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
         // Never wait for a later GMM1 while an earlier GMM2 owns the mailbox.
         if (ready) progress = (ConsumeIssuedReorders(completion, directReorder, timer) != 0U) || progress;
         if (ready && packDone) progress = peer.TryCombine(true) || progress;
+        if constexpr (dual) {
+            if (ready && packDone) progress = extra.TryCombine(true) || progress;
+            extraIncoming.Poll();
+        }
         incoming.Poll();
         if (!progress && directReorder.hasPending) {
             directReorder.FlushPending();
@@ -585,7 +605,7 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
             CooperativeNoWait before;
             progress = shared.TryOne(before);
         }
-        if (ready && packDone && peer.Done() && completion.Done() && !directReorder.hasPending &&
+        if (ready && packDone && peer.Done() && (!dual || extra.Done()) && completion.Done() && !directReorder.hasPending &&
             nextGather >= a.config.fragmentCount && shared.Done())
             break;
         if (!progress) {
@@ -596,7 +616,10 @@ __aicore__ inline void RunCooperativeAiv1(Arguments& a, uint32_t core, Timer& ti
     }
     directReorder.FlushPending();
     pack.Close();
-    if (!a.sharedExperts) peer.FinishRouted(incoming);
+    if (!a.sharedExperts) {
+        if constexpr (dual) extra.FinishRouted(extraIncoming);
+        peer.FinishRouted(incoming);
+    }
     if (!peer.Active()) timer.CoarseEnd(CoarsePhase::Activation);
     // S1 preserves the outer Reduce -> final quiet/finished-observe ordering.
 }

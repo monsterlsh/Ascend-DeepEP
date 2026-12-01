@@ -20,6 +20,14 @@ struct Mc2MoeContext {
     uint64_t hcommHandle_[HCCL_MAX_RANK_SIZE];  // 支持ROCE或者URMA
 };
 
+// MTE plans append their immutable calibrated table to the private peer context.
+// GM-to-UB DataCopy requires a 32-byte aligned source.
+constexpr uint32_t MTE_GELU_LUT_OFFSET = (sizeof(Mc2MoeContext) + 31U) / 32U * 32U;
+constexpr uint32_t MteContextBytes(uint16_t lutWords)
+{
+    return lutWords ? MTE_GELU_LUT_OFFSET + lutWords * sizeof(uint32_t) : sizeof(Mc2MoeContext);
+}
+
 struct MoeCommContext {
     uint32_t epRankId;
     uint32_t rankSizePerServer;

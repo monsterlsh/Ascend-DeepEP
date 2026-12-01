@@ -594,14 +594,15 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeTilingData* t)
 {
 #ifdef DEEPEP_MEGAMOE_ROCE
     const int64_t ranksPerServer = RailServerSize(t);
+    const bool geluActivation = t->actMode == static_cast<uint8_t>(MegaMoeActMode::GELU);
     const bool decode = UseHierarchicalRoce(t)
                             ? t->bs <= HIERARCHICAL_MAX_TOKENS
                             : UseDecodeInputReady(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, t->bs);
-    return UsesMteLayout(t->topoType) && decode &&
+    return !geluActivation && UsesMteLayout(t->topoType) && decode &&
            (t->epWorldSize <= ranksPerServer || t->epWorldSize % ranksPerServer == 0) &&
            t->blockAivNum > CalcServerNum(t->epWorldSize, ranksPerServer);
 #else
-    return t->topoType == TOPO_TYPE_MTE &&
+    return t->topoType == TOPO_TYPE_MTE && t->actMode != static_cast<uint8_t>(MegaMoeActMode::GELU) &&
            UseDecodeInputReady(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4, t->bs) &&
            (t->epWorldSize <= MEGA_MOE_SERVER_SIZE || t->epWorldSize % MEGA_MOE_SERVER_SIZE == 0) &&
            t->blockAivNum > CalcServerNum(t->epWorldSize);

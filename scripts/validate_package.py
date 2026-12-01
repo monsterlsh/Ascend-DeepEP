@@ -66,7 +66,8 @@ def inspect_wheel(path):
         if len([n for n in names if n.endswith("deepseek-deepep.LICENSE")]) != 1:
             raise RuntimeError("Wheel must include the adopted API's third-party license")
         info = json.loads(archive.read("deep_ep/_build_info.json"))
-        beta = info.get("megamoe", {}).get("enabled", False)
+        megamoe = info.get("megamoe", {})
+        beta = megamoe.get("enabled", False)
         beta_names = [name for name in names if name.startswith("deep_ep_experimental/megamoe/")]
         if beta:
             required = {

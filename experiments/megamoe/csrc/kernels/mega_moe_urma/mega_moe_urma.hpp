@@ -26,6 +26,7 @@ using namespace AscendC;
 // Peer-start publication uses scratch above Pack's live buffers.
 constexpr uint32_t kCommunicationSignalOffset = kPackUbBase + kPackUbBytes;
 static_assert(kCommunicationSignalOffset % 32U == 0U);
+static_assert(kCommunicationSignalOffset + kSignalCopyBytes <= kMteScratchOffset);
 
 __aicore__ inline void TraceLocalSync(Timer& timer, uint32_t stage)
 {
@@ -53,8 +54,11 @@ __aicore__ inline void PublishPeerStart(const Arguments& args, uint32_t owner, T
     meta.peer = peer;
     timer.Begin(Phase::Barrier);
     const uint64_t start = timer.TraceBegin();
-    PublishDone(reinterpret_cast<__gm__ uint8_t*>(args.symmetric), PeerPhaseSlot<S>(args, 0U, args.config.rank), peer,
-                args.config.epoch, signal, EVENT_ID0);
+    const uint64_t slot = PeerPhaseSlot<S>(args, 0U, args.config.rank);
+    if (RemoteHost(args, peer))
+        RocePublish(args, slot, peer, kPayloadQp);
+    else
+        PublishDone(reinterpret_cast<__gm__ uint8_t*>(args.symmetric), slot, peer, args.config.epoch, signal, EVENT_ID0);
     timer.TraceEnd(TraceEvent::PublishStart, start, meta);
     timer.End(Phase::Barrier);
 }
@@ -92,6 +96,10 @@ __aicore__ inline void ProcessRouted(Arguments& args)
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U && block < communicationWorkers) {
             PublishPeerStart<S>(args, block, timer);
+            if constexpr (S::kEp == kMaxWorld) {
+                const auto owner = PeerOwnerForSlot(S::kEp, block, 1U);
+                if (owner < S::kEp - 1U) PublishPeerStart<S>(args, owner, timer);
+            }
         }
         timer.CoarseBegin(CoarsePhase::Pack);
         const uint32_t worker = LocalWorkerIndex(block, GetSubBlockIdx());
@@ -112,7 +120,7 @@ __aicore__ inline void ProcessRouted(Arguments& args)
         WaitRouteSummary(args, timer, S::kExperts <= 1984U);
         RunProfiledCompute<S>(args, block, timer);
     } else {
-        SharedIncoming<S> incoming{args, block};
+        SharedIncoming<S> incoming{args, PeerOwnerForSlot(S::kEp, block, 0U)};
         RunCooperativeAiv1<S>(args, block, timer, incoming);
     }
     if constexpr (g_coreType == AIV) {
@@ -141,13 +149,17 @@ __aicore__ inline void ProcessRouted(Arguments& args)
         }
         if (GetSubBlockIdx() == 1U && block < communicationWorkers) {
             DirectUrmaQuiet(args, block);
+            if constexpr (S::kEp == kMaxWorld) {
+                const auto owner = PeerOwnerForSlot(S::kEp, block, 1U);
+                if (owner < S::kEp - 1U) DirectUrmaQuiet(args, owner);
+            }
         }
     }
     // A local MIX join, not a rank barrier: every reducer, peer owner and AIC
     // must finish before returning and reusing this invocation's workspaces.
     TraceLocalSync(timer, 3U);
     if constexpr (g_coreType == AIV) {
-        if (block == 0U && GetSubBlockIdx() == 0U) {
+        if (!args.config.windowedTransport && block == 0U && GetSubBlockIdx() == 0U) {
             auto* epochPtr = reinterpret_cast<__gm__ uint64_t*>(args.symmetric + args.config.epochOffset);
             AscendC::WriteGmByPassDCache(epochPtr, args.config.epoch);
             AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
