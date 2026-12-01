@@ -761,7 +761,7 @@ public:
         WaitFlag<HardEvent::MTE2_V>(ev);
         auto* bufPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(buf.GetPhyAddr());
         auto* wPtr = reinterpret_cast<__ubuf__ const float*>(weights_.GetPhyAddr()) + pendingToken_ * TopK;
-        constexpr uint32_t kFullMask = (uint32_t{1} << TopK) - 1U;
+        constexpr uint32_t kFullMask = static_cast<uint32_t>((uint64_t{1} << TopK) - 1U);
         if constexpr (FuseShared) {
             if (pendingMode_ == kModeAddShared) {
                 asc_vf_call<AddSharedOnlyVF>(bufPtr, pendingCols_, kChunkCols);
@@ -874,7 +874,10 @@ __aicore__ inline void ReduceColumns(const Arguments& args, uint32_t worker, uin
     bool allInputsReady = GenericAllReduceInputsReady<S>(args);
     if (allInputsReady) GenericGateReduceInputs();
     constexpr int32_t kSharedGmm2TilesPerGroup = static_cast<int32_t>(S::kHidden / 256U);
-    static_assert(TopK >= 1U && TopK <= ReduceUbContract::topk);
+    static_assert(TopK >= 1U && TopK <= kWindowMaxTopk);
+    // Windowed TopK uses the existing metadata region with fewer tokens per worker.
+    static_assert(TopK <= ReduceUbContract::topk ||
+                  ((kWindowTokens + S::kReduceWorkers - 1U) / S::kReduceWorkers) * TopK <= Ub::maxRoutes);
     if (column == 0U) {
         WaitPackInverseReady<S>(args);
         GlobalTensor<uint8_t> ids;

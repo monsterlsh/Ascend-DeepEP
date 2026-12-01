@@ -29,15 +29,15 @@ struct DeviceRouteInfo {
     // Keep the early Pack-only prefix on separate cache lines from the late
     // receive summary, which is published while Pack/Dispatch are running.
     uint32_t outgoingPadding[15U];
-    uint32_t incoming[kWorld][kMaxLocalExperts + 1U];  // source-local expert prefix
-    uint32_t sources[kMaxLocalExperts][kWorld + 1U];   // expert-local source prefix
+    uint32_t incoming[kMaxWorld][kMaxLocalExperts + 1U];  // source-local expert prefix
+    uint32_t sources[kMaxLocalExperts][kMaxWorld + 1U];   // expert-local source prefix
     uint32_t groupBase[kMaxLocalExperts + 1U];
     uint32_t compactBase[kMaxLocalExperts + 1U];
-    uint64_t returnBase[kWorld];
+    uint64_t returnBase[kMaxWorld];
     uint64_t gmm1Base[kMaxLocalExperts + 1U];
-    uint32_t sendCvBase[kWorld + 1U], recvCvBase[kWorld + 1U];
+    uint32_t sendCvBase[kMaxWorld + 1U], recvCvBase[kMaxWorld + 1U];
 };
-static_assert(sizeof(DeviceRouteInfo) < 32U * 1024U);
+static_assert(sizeof(DeviceRouteInfo) < 64U * 1024U);
 static_assert(offsetof(DeviceRouteInfo, incoming) % 64U == 0U);
 
 URMA_ROUTE_INLINE uint32_t RouteMin(uint32_t a, uint32_t b)
@@ -175,7 +175,7 @@ URMA_ROUTE_INLINE void CompileDeviceRoutes(Config& c, URMA_ROUTE_UB DeviceRouteI
     // data-dependent task queue. Existing static Pack ownership is unchanged.
     for (uint32_t cv = 0; cv < c.packRoundCount; ++cv) {
         uint64_t rows = 0U;
-        for (uint32_t peer = 0; peer < kWorld; ++peer) {
+        for (uint32_t peer = 0; peer < kMaxWorld; ++peer) {
             Chunk chunk{};
             if (peer < S::kEp) {
                 const uint32_t base = r.outgoing[peer * le];
@@ -302,8 +302,8 @@ URMA_ROUTE_INLINE void BuildRouteSummary(Config& c, URMA_ROUTE_UB DeviceRouteInf
         const uint32_t rows = r.sources[e][S::kEp];
         r.groupBase[e + 1U] = r.groupBase[e] + (rows + 255U) / 256U;
         r.compactBase[e + 1U] = r.compactBase[e] + rows;
-        r.gmm1Base[e + 1U] = r.gmm1Base[e] + uint64_t(rows / 256U) * PlanGmm1Tiles<S>(256U) +
-                             (rows % 256U ? PlanGmm1Tiles<S>(rows % 256U) : 0U);
+        r.gmm1Base[e + 1U] = r.gmm1Base[e] + uint64_t(rows / 256U) * Gmm1ComputeTileCount(256U, c) +
+                             (rows % 256U ? Gmm1ComputeTileCount(rows % 256U, c) : 0U);
     }
     c.fragmentCount = r.groupBase[le];
     c.receiveRows = r.compactBase[le];
@@ -376,7 +376,7 @@ URMA_ROUTE_INLINE void EmitRouteGroups(const Config& c, URMA_ROUTE_UB DeviceRout
                    uint64_t(r.compactBase[e]) + first,
                    last - first,
                    prefix.Group(g + 1U) - segment,
-                   r.gmm1Base[e] + uint64_t(g - r.groupBase[e]) * PlanGmm1Tiles<S>(256U),
+                   r.gmm1Base[e] + uint64_t(g - r.groupBase[e]) * Gmm1ComputeTileCount(256U, c),
                    uint64_t(g) * (S::kHidden / 256U)};
         for (uint32_t s = 0; s < S::kEp; ++s) {
             uint32_t lo = RouteMax(first, r.sources[e][s]);
@@ -444,7 +444,7 @@ URMA_ROUTE_INLINE void EmitRoutePack(const Config& c, URMA_ROUTE_UB DeviceRouteI
 {
     for (uint32_t cv = range.first; cv < range.last; ++cv) {
         uint64_t total = 0U;
-        for (uint32_t peer = 0; peer < kWorld; ++peer) {
+        for (uint32_t peer = 0; peer < kMaxWorld; ++peer) {
             Chunk chunk{};
             if (peer < S::kEp) {
                 const uint32_t base = r.outgoing[peer * S::kLocalExperts],
@@ -519,14 +519,14 @@ URMA_ROUTE_INLINE void SummarizeRouteExperts(const Config& c, URMA_ROUTE_UB Devi
                                              uint32_t end)
 {
     for (uint32_t e = begin; e < end; ++e) {
-        for (uint32_t s = 0; s <= kWorld; ++s) r.sources[e][s] = 0U;
+        for (uint32_t s = 0; s <= kMaxWorld; ++s) r.sources[e][s] = 0U;
         for (uint32_t s = 0; s < S::kEp; ++s)
             r.sources[e][s + 1U] = r.sources[e][s] + r.incoming[s][e + 1U] - r.incoming[s][e];
         const uint32_t rows = r.sources[e][S::kEp];
         r.groupBase[e + 1U] = (rows + 255U) / 256U;
         r.compactBase[e + 1U] = rows;
         r.gmm1Base[e + 1U] =
-            uint64_t(rows / 256U) * PlanGmm1Tiles<S>(256U) + (rows % 256U ? PlanGmm1Tiles<S>(rows % 256U) : 0U);
+            uint64_t(rows / 256U) * Gmm1ComputeTileCount(256U, c) + (rows % 256U ? Gmm1ComputeTileCount(rows % 256U, c) : 0U);
     }
 }
 

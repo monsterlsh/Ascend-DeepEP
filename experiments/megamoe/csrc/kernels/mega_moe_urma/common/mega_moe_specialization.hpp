@@ -21,18 +21,19 @@ template <uint32_t Capacity, uint32_t Hidden, uint32_t Intermediate, uint32_t To
           uint32_t Ep, uint32_t WeightsType, uint32_t CubeCores = kAic, uint32_t VectorCores = 2U * kAic,
           uint32_t SharedMode = 0U>
 struct MegaMoeSpec {
-    static_assert(Ep >= kMinWorld && Ep <= kWorld, "URMA requires EP4/EP8/EP16");
+    static_assert(Ep >= kMinWorld && (Ep <= kWorld || Ep == kMaxWorld), "URMA requires EP4/EP8/EP16 or windowed EP32");
     static_assert(LocalExperts >= 1U && LocalExperts <= kMaxLocalExperts);
     // Qualify the capacity constant so this does not resolve to kExperts below.
     static_assert(Ep * LocalExperts <= MegaMoeUrma::kExperts);
-    static_assert(TopKCount >= 1U && TopKCount <= 8U);
+    static_assert(TopKCount >= 1U && TopKCount <= kWindowMaxTopk);
     static_assert(Hidden >= 256U && Hidden <= 8192U && Hidden % 256U == 0U);
     static_assert(Intermediate >= 256U && Intermediate <= 16384U && Intermediate % 256U == 0U);
     static_assert(WeightsType <= 1U);
     static_assert(Capacity >= 1U);
     static_assert(CubeCores >= kMinAic && CubeCores <= kMaxAic && VectorCores == 2U * CubeCores,
                   "URMA requires supported AIC/AIV core counts with 1:2 mix ratio");
-    static_assert(CubeCores > Ep - 1U, "URMA requires at least one activation core beyond communication peers");
+    static constexpr uint32_t kCommunicationWorkers = Ep == kMaxWorld ? Ep / 2U : Ep - 1U;
+    static_assert(CubeCores > kCommunicationWorkers, "URMA requires at least one activation core beyond communication peers");
     static_assert(SharedMode <= 2U);
 
     static constexpr uint32_t kSourceRowCapacity = Capacity;
@@ -50,7 +51,6 @@ struct MegaMoeSpec {
         WeightsType ? ((Hidden / 32U + 31U) / 32U) * 32U + 32U : Hidden / 32U;
     static constexpr uint32_t kCubeCores = CubeCores;
     static constexpr uint32_t kVectorCores = VectorCores;
-    static constexpr uint32_t kCommunicationWorkers = Ep - 1U;
     static constexpr uint32_t kActivationWorkers = CubeCores - kCommunicationWorkers;
     static constexpr uint32_t kReduceWorkers = VectorCores - kCommunicationWorkers;
     static constexpr bool kSharedBf16 = SharedMode == 1U;

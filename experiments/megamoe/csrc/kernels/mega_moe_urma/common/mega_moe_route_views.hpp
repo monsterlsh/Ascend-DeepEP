@@ -135,7 +135,7 @@ __aicore__ inline Fragment RuntimeFragment(const Arguments& args, uint32_t group
             uint64_t(info->compactBase[expert]) + first,
             rows,
             0U,
-            info->gmm1Base[expert] + uint64_t(group - info->groupBase[expert]) * Gmm1ComputeTileCount<S>(kComputeTileM),
+            info->gmm1Base[expert] + uint64_t(group - info->groupBase[expert]) * Gmm1ComputeTileCount(kComputeTileM, args.config),
             uint64_t(group) * (S::kHidden / kComputeTileN)};
 }
 
