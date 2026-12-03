@@ -12,7 +12,7 @@ from .trace_parser import event_family, merge_intervals
 
 
 def compact_events(raw, rank):
-    """Read only written slots; no wide CSV, task metadata or trace JSON is needed."""
+    """Read written slots and the coordinates of routed input waits directly from the raw timer."""
     if len(raw) != p.TOTAL_BUFFER_SIZE:
         raise ValueError(f"rank={rank}: timer size differs from the installed protocol")
     events = []
@@ -30,7 +30,9 @@ def compact_events(raw, rank):
             offset = core * p.COUNTERS_PER_CORE + slot * 2
             start, end = int(raw[offset]), int(raw[offset + 1])
             validate_event_lane(name, core, core_type, start, end)
-            if end > start > 0 and name != "KERNEL_TIMING" and "WAIT" not in name:
+            # Keep the explicit routed GMM1 input wait for dependency attribution.
+            is_input_wait = name.startswith("AIC_GMM1_WAIT_")
+            if end > start > 0 and name != "KERNEL_TIMING" and ("WAIT" not in name or is_input_wait):
                 events.append(
                     dict(
                         name=name,
@@ -40,6 +42,7 @@ def compact_events(raw, rank):
                         rank=rank,
                         start_cycle=start,
                         end_cycle=end,
+                        task=p.task_metadata(raw, core, slot) if is_input_wait else {},
                     )
                 )
     return events
@@ -48,10 +51,10 @@ def compact_events(raw, rank):
 def rank_breakdown(events, rank):
     """A visible trace envelope is not profiler E2E, nor pure Cube execution time."""
     result = dict(rank=rank, status="unavailable")
-    active = [e for e in events if "WAIT" not in e["name"] and event_family(e["name"]) != "KERNEL_TIMING"]
     families = defaultdict(list)
-    for event in active:
+    for event in events:
         families[event_family(event["name"])].append(event)
+    active = [e for e in events if "WAIT" not in e["name"] and event_family(e["name"]) != "KERNEL_TIMING"]
     required = ("AIV_DISPATCH", "AIC_GMM1", "AIC_GMM2", "AIV_UNPERMUTE")
     missing = [name for name in required if not families[name]]
     if missing:
@@ -81,6 +84,51 @@ def rank_breakdown(events, rank):
     def us(cycles):
         return cycles / p.CYCLE_TO_US
 
+    # Both lanes use the same device clock. Intersect their measured time on
+    # the final AIC's group without charging another group's parallel work.
+    def group_intervals(family, sub_id):
+        return [
+            (e["start_cycle"], e["end_cycle"])
+            for e in families[family]
+            if e["group_id"] == lane[0] and e["sub_id"] == sub_id
+        ]
+
+    def duration(intervals):
+        return sum(end - begin for begin, end in intervals)
+
+    dispatch_wait = merge_intervals(group_intervals("AIC_GMM1_WAIT", 0))
+    prologue = merge_intervals(group_intervals("AIV_GMM1_PROLOGUE", 0))
+    wait_cycles, prologue_cycles = duration(dispatch_wait), duration(prologue)
+    both_cycles = wait_cycles + prologue_cycles - duration(merge_intervals(dispatch_wait + prologue))
+    dispatch_spans = sorted(group_intervals("AIV_DISPATCH", 1))
+    gaps = [begin - prev_end for (_, prev_end), (begin, _) in zip(dispatch_spans, dispatch_spans[1:])]
+    if any(gap < 0 for gap in gaps):
+        raise ValueError(f"rank={rank} group={lane[0]}: overlapping AIV1 dispatch spans")
+
+    # Each AIC can wait on the same input rows. Keep the longest individual
+    # wait and its lane; summing these consumers would exaggerate latency.
+    by_rows = defaultdict(list)
+    missing_coords = 0
+    for wait in families["AIC_GMM1_WAIT"]:
+        task = wait.get("task", {})
+        if not all(k in task for k in ("expert_id", "row_start", "row_count")):
+            missing_coords += 1
+            continue
+        by_rows[task["expert_id"], task["row_start"], task["row_count"]].append(wait)
+    row_waits = []
+    for (expert, row, count), waits in sorted(by_rows.items()):
+        longest = max(waits, key=lambda e: e["end_cycle"] - e["start_cycle"])
+        row_waits.append(
+            dict(
+                expert_id=expert,
+                row_start=row,
+                row_count=count,
+                samples=len(waits),
+                max_wait_us=us(longest["end_cycle"] - longest["start_cycle"]),
+                max_wait_aic_group=longest["group_id"],
+                first_ready_observed_after_dispatch_us=us(min(e["end_cycle"] for e in waits) - dispatch),
+            )
+        )
     sync = families["AIV_INPUT_CROSS_RANK_SYNC"]
     return dict(
         result,
@@ -94,6 +142,13 @@ def rank_breakdown(events, rank):
         gmm1_spans_us=us(spans["AIC_GMM1"]),
         gmm2_spans_us=us(spans["AIC_GMM2"]),
         gmm_uncovered_us=us(last - first - total),
+        dispatch_to_gmm1_wait_us=us(wait_cycles) if dispatch_wait else None,
+        aiv0_gmm1_prologue_us=us(prologue_cycles) if prologue else None,
+        wait_prologue_overlap_us=us(both_cycles) if dispatch_wait and prologue else None,
+        dispatch_span_mean_us=us(duration(dispatch_spans) / len(dispatch_spans)) if dispatch_spans else None,
+        dispatch_gap_mean_us=us(sum(gaps) / len(gaps)) if gaps else None,
+        dispatch_input_wait_by_rows=row_waits or None,
+        input_wait_missing_coords=missing_coords,
         input_sync_max_us=max((us(e["end_cycle"] - e["start_cycle"]) for e in sync), default=None),
         dispatch_at_us=us(dispatch - origin),
         first_gmm_at_us=us(first - origin),
@@ -105,10 +160,18 @@ def rank_breakdown(events, rank):
 def write_breakdown(records, output_dir, case_label):
     records = sorted(records, key=lambda r: r["rank"])
     notes = (
-        "rank-local raw time; WAIT hidden, input-sync NOT compressed; not profiler E2E",
+        "rank-local raw time; phase boundaries exclude WAIT; input-sync NOT compressed; not profiler E2E",
         "head=[0,dispatch); launch=[dispatch,first_gmm); GMM=[first_gmm,last_gmm); tail=[last_gmm,end)",
         "GMM1/GMM2 spans use final_aic_group only; uncovered includes its start skew and unrecorded gaps",
         "spans may contain internal waits; uncovered is NOT proven hardware idle",
+        "final AIC group: dispatch_to_gmm1_wait_us measures the wait for routed input rows from Dispatch",
+        "its W4A8 AIV0 GMM1 prologue includes weight unpacking, L1 B slot handoff and pipeline drain",
+        "wait_prologue_overlap_us measures concurrent intervals; L1 B slot wait has no independent timer",
+        "missing dependency spans are reported as N/A",
+        "dispatch_span_mean_us and dispatch_gap_mean_us use successive Dispatch spans on the final group's AIV1",
+        "dispatch_input_wait_by_rows groups AIC input waits by expert and row range across all groups",
+        "first_ready_observed_after_dispatch_us uses the earliest AIC wait end relative to the first Dispatch",
+        "Dispatch end is a slice boundary; exact publication time of its last input row is unavailable",
     )
     rows = (
         "head_us",
@@ -121,6 +184,11 @@ def write_breakdown(records, output_dir, case_label):
         "gmm1_spans_us",
         "gmm2_spans_us",
         "gmm_uncovered_us",
+        "dispatch_to_gmm1_wait_us",
+        "aiv0_gmm1_prologue_us",
+        "wait_prologue_overlap_us",
+        "dispatch_span_mean_us",
+        "dispatch_gap_mean_us",
         "dispatch_at_us",
         "first_gmm_at_us",
         "last_gmm_at_us",
@@ -129,13 +197,13 @@ def write_breakdown(records, output_dir, case_label):
     lines = [f"[TIMER-BREAKDOWN] case={case_label}", *(f"[TIMER-BREAKDOWN] {note}" for note in notes)]
     for offset in range(0, len(records), 8):
         batch = records[offset : offset + 8]
-        lines.append(f"{'metric / us':<22}" + "".join(f"{'rank' + str(r['rank']):>13}" for r in batch))
+        lines.append(f"{'metric / us':<26}" + "".join(f"{'rank' + str(r['rank']):>13}" for r in batch))
         for name in rows:
             values = []
             for record in batch:
                 value = record.get(name)
                 values.append("N/A" if value is None else str(value) if name == "final_aic_group" else f"{value:.3f}")
-            lines.append(f"{name:<22}" + "".join(f"{value:>13}" for value in values))
+            lines.append(f"{name:<26}" + "".join(f"{value:>13}" for value in values))
     lines.extend(
         f"[TIMER-BREAKDOWN] rank={r['rank']} unavailable: {r['reason']}" for r in records if r["status"] != "ok"
     )

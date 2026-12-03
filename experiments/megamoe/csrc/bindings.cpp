@@ -84,6 +84,7 @@ PYBIND11_MODULE(_C, module)
         .def("ep32_drain", &Plan::ep32_drain)
         .def("ep32_clear", &Plan::ep32_clear)
         .def_property_readonly("effective_wave", &Plan::effective_wave)
+        .def_property_readonly("mte_gelu_lut_words", &Plan::mte_gelu_lut_words)
         .def_property_readonly("bf16_decode_active", [](const Plan& plan) { return plan.bf16_decode_active(); })
         .def_property_readonly("bf16_bs96_active", [](const Plan& plan) { return plan.bf16_decode_active(96); })
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes);

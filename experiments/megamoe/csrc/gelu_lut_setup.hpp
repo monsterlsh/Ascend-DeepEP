@@ -5,11 +5,31 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include "kernels/mega_moe_common/common/mega_moe_constants.hpp"
 
 namespace deepep::megamoe {
+
+enum class MteGeluImpl { Auto, Erf, Lut };
+
+inline MteGeluImpl ParseMteGeluImpl(const char* value)
+{
+    const std::string_view mode = value ? value : "auto";
+    if (mode == "auto") return MteGeluImpl::Auto;
+    if (mode == "erf") return MteGeluImpl::Erf;
+    if (mode == "lut") return MteGeluImpl::Lut;
+    throw std::invalid_argument("DEEPEP_MEGAMOE_MTE_GELU_IMPL must be auto, erf, or lut");
+}
+
+inline uint16_t MteGeluWordsForLaunch(uint16_t calibratedWords, bool fits, bool requireLut)
+{
+    if (requireLut && (!fits || calibratedWords == 0))
+        throw std::invalid_argument("Forced MTE GELU LUT is unavailable for this plan shape");
+    return fits ? calibratedWords : 0;
+}
 
 // The directory and the distinct pages must fit together in the AIV lookup buffer.
 inline std::vector<uint32_t> PackGeluLookupTable(const std::vector<uint32_t>& factors)

@@ -4,12 +4,12 @@
 
 ---
 
-## 0. 给其他 AI 的 30 秒结论
+## 0. EP16 W4A8 归因摘要
 
-1. **`AIV_SWIGLU` 变慢是 GELU 激活本身**：GELU 走 `ErfAPI::ErfSubsectionCompute`（或 LUT 双 `Gather`），SwiGLU 走 `Exp + Adds + Div + Mul`。单 tile 51.92 µs vs 5.93 µs（**8.8×**），且 GELU 的 `AIV_SWIGLU_WAIT` 为 0，说明是纯计算，不是等待。
-2. **`AIV_GMM1_PROLOGUE` 变慢主要是 early-weighting 的 prefetch 路径**：GELU early（`topk_weights_type=1`）走 `Gmm1Aiv0PrefetchEpilogueGeneric`（等 GM tile 状态 + 从 GM 读回 + 反量化），SwiGLU late（`0`）走 `Gmm1Aiv0EpilogueGeneric`（直接消费 AIC 的 UB tile）。单次 26.89 µs vs 8.18 µs（**3.3×**），调用次数相同（50/core），所以不是“tile 数翻倍”造成的，而是单次 prefetch 成本。
-3. **`AIV_DISPATCH` 变慢是调度/反压的连带效应**：dispatch 代码两臂相同，但 GELU 每核 slice 50 个 vs SwiGLU 46 个，且单次 span 17.16 µs vs 7.28 µs（**2.4×**）。dispatch 与 Activation/Combine 共用 AIV 核，激活变长会以核内等待/反压形式拉长 dispatch span。
-4. **重要混淆变量**：当前对比是 **GELU early（`topk_weights_type=1`）vs SwiGLU late（`0`）**，同时改变了“激活函数 + 加权位置 + prefetch 路径”三件事。上述倍数是组合效应，**不能单独归因于 GELU**。
+1. **激活与量化**。GELU early 每个 epilogue tile 为 51.92 µs，SwiGLU late 为 5.93 µs。这个 span 包含 GM 读、激活、MX 量化、写回和同步。首窗两臂每个 tile 分别处理 256 和 128 个逻辑输出列。
+2. **GMM1 输入就绪**。GELU 的 `AIC_GMM1_WAIT` 每核累计 1176.9 µs。AIC 等待 Dispatch 发布当前 M 组所需的全部行。AIV0 的 `AIV_GMM1_PROLOGUE` 同时覆盖 W4 权重展开和缓冲等待，这两个时长可能沿同一依赖链增长。
+3. **Dispatch**。历史实现的 early 路径在每行载荷中附带对齐后的 Top-K 权重，并在写 metadata 前提取选中的权重。分析 17.16 µs 对 7.28 µs 的差异，需要区分每行处理成本、每次 span 覆盖的行数与相邻 span 的调度间隔。
+4. **比较口径**。GELU early 和 SwiGLU late 同时改变加权位置、投影形状、小窗 gate/up 融合、wave 预算及 AIV1 调度。下表记录原始对照实验，修复后的收益需要单独测量。
 5. **端到端**：EP16 L01 W4A8，GELU 1.640 M token/s vs SwiGLU 3.246 M token/s；首窗掩盖率 Total **54.55% vs 63.53%（-8.97 pp）**。EP32 诊断值 **50.21% vs 55.11%（-4.90 pp）**，但非正式验收（两节点 build 不一致）。
 
 ---
@@ -18,12 +18,11 @@
 
 | 项 | 值 |
 |---|---|
-| 用例 | L01，BS=39280/卡，E=800，EP=16，topK=25，GMM1 4096×1536，GMM2 1536×4096 |
+| 用例 | L01，BS=39280/卡，E=800，EP=16，topK=25，GMM1 为 GELU 4096×1536 / SwiGLU 4096×3072，GMM2 为 1536×4096 |
 | 量化 | W4A8（`fp8xfp4`） |
 | 拓扑 | 单机 16 卡，`backend=mte` |
 | GELU arm | `gelu/perf-w4a8`，`run_id=071cd34d-1a3b-4ab7-85a2-aa8bb8d5d7d9`，`topk_weights_type=1` |
 | SwiGLU arm | `swiglu/perf-w4a8`，`topk_weights_type=0` |
-
 | timer ranks | `[0, 4, 8, 12]` |
 | window | `window_tokens=256`，`windows_per_forward=154`，`iters=3` |
 
@@ -32,11 +31,11 @@
 ## 2. 测量口径（必须先读）
 
 1. **单核中位数，不是跨核总和**。本文“每核耗时”指：对 28 个 AIV/AIC 核，各自累加该事件时长，再取中位数；“每核次数”同理。跨核总和会被核数放大，不能直接当延迟看。
-2. **WAIT 是消费者等生产者**，不是硬件空闲。`AIC_GMM1_WAIT` 大 = AIC 在等 AIV0 的 prologue/输入；`AIV_SWIGLU_WAIT` 大 = 激活核在等 GMM1 tile。
-3. **span 内含内部等待**。`AIV_DISPATCH`、`AIV_SWIGLU` 的 timer span 包住的不只是纯计算，还包含核内同步/反压，所以“变慢”可能是被下游拖住。
+2. **WAIT 的生产者**。`AIC_GMM1_WAIT` 测量 AIC 等待 Dispatch 行计数达标的时间。`AIV_SWIGLU_WAIT` 测量显式等待 GMM1 输出 tile 的时间。
+3. **span 的边界**。显式 tile WAIT 结束后，timer 会重设 tile 的起点。其余流水同步、访存与计算仍可进入执行 span。
 4. **首窗**。掩盖率只统计第一个 physical window（token `[0,256)`），不是全 batch；`Total` 是 Dispatch 与 Combine 的并集。
-5. **GELU 是单投影**。`ActivationFactor(GELU)=ACTIVATION_N_SINGLE=1`，SwiGLU 为 `ACTIVATION_N_HALF=2`，所以 GELU 的激活 tile 数约为 SwiGLU 的一半（11/core vs 21/core），但单 tile 更贵。
-6. **`AIV_SWIGLU_WAIT` 在 GELU 下计数为 0**：GELU early 的 prefetch 路径等待发生在 `WaitGmm1TileStatus`，但该 arm 未产生该事件；这本身是“GELU 激活 span 基本是纯计算”的直接证据。
+5. **有效输出元素**。两臂的激活输出宽都是 1536。256-token 窗下 SwiGLU 走小 batch gate/up 融合，每个逻辑 tile 输出 128 列，GELU 输出 256 列。跨臂比较时按实际有效行数 × 列数归一化。
+6. **就绪探测**。独立 AIV1 调度在启动 tile timer 前探测标志。未就绪时可先做其他工作，这种探测不会产生 `AIV_SWIGLU_WAIT`。
 
 ---
 
@@ -56,7 +55,7 @@
 | **GMM uncovered** | **1403.7 µs** | **522.8 µs** | **2.68×** |
 | input sync max | 191.9 µs | — | — |
 
-> 关键：GELU 的 **GMM1 计算 span 反而更短**（单投影），但 GMM window 和 uncovered 大幅更长。说明瓶颈不在矩阵计算，而在 GMM1 前置准备、激活、通信 envelope。
+> GMM uncovered 从全核首末 GMM 边界中扣除最后完成的 AIC 的 GMM spans。它包括这个核的启动偏移及未记录的间隙，无法直接换算为可回收的时间。
 
 ### 3.2 每核事件统计（rank 0，28 核中位数）
 
@@ -74,11 +73,7 @@
 | `AIC_GMM2_WAIT` | 211.6 µs | 29 | 7.30 µs | 125.0 µs | 29 | 4.31 µs | 1.69× | 1.69× |
 | `AIV_GMM2_PROLOGUE` | 461.2 µs | 50 | 9.22 µs | 306.4 µs | 50 | 6.13 µs | 1.51× | 1.51× |
 
-> 读法：
-> - `AIV_SWIGLU` 次数少一半、单次贵 8.75 倍，总耗时仍高 4.58 倍 → **纯计算差异**。
-> - `AIV_GMM1_PROLOGUE` 次数相同、单次贵 3.29 倍 → **单次路径成本差异**（prefetch），不是 tile 数。
-> - `AIC_GMM1_WAIT` 高 27.9 倍 → AIC 大量时间在等 AIV0 的 prologue，进一步证明 prologue 是上游瓶颈。
-> - `AIV_DISPATCH` 次数只多 9%、单次贵 2.36 倍 → **不是 slice 数能解释的，主要是 span 内等待/反压**。
+> 每核 50 次 prologue 是外层 expert slice 次数。每个 slice 分到的实际 tile、有效行数和内部等待都可不同。Dispatch span 也可能一次覆盖多个专家。
 
 ### 3.3 跨核总和（aggregate_events，rank 0）
 
@@ -120,137 +115,40 @@
 
 ---
 
-## 4. 逐事件归因
+## 4. W4A8 调用链
 
-### 4.1 `AIV_SWIGLU`：GELU 激活本身慢（高置信）
+### 4.1 激活与 LUT
 
-**代码证据**
+`RunReadyGmm1ActivationTileA8W4` 或顺序调度的 AIV1 消费 GMM1 的 GM 输出。early 额外读取路由权重。随后 `BlockEpilogueActivationMxQuant::operator()` 执行激活、MX 量化、输出与 scale 写回。查表和向量 erf 只替换其中的 GELU factor 计算。旧版 MTE forward 重建 tiling 时会丢失准备好的 `geluLutWords`。历史 trace 未记录设备实际采用的 GELU 实现。[W4A8 激活](../experiments/megamoe/csrc/kernels/mega_moe_common/stage/mega_moe_gmm1_activation.hpp) · [epilogue](../experiments/megamoe/csrc/kernels/mega_moe/epilogue/block_epilogue_activation_mx_quant.hpp) · [host plan](../experiments/megamoe/csrc/forward.cpp)
 
-- GELU（`experiments/megamoe/csrc/kernels/mega_moe_common/epilogue/activation/activation_common.hpp`）：
-  - `ComputeGeluFactor`（约 83–92 行）：`Muls(x, 0.70710678)` → `AscendC::ErfAPI::ErfSubsectionCompute(factor, scaled, mask)` → `Adds(factor, 1.0)`。
-  - LUT 路径 `WeightedGeluVector`（约 115–136 行）：`Gather(base, table, page)` + `Gather(factor, table, pos)`，**每向量两次 Gather**。
-  - `RunGELU`（139 行起）按行/向量循环。
-- SwiGLU（`experiments/megamoe/csrc/kernels/mega_moe/epilogue/activation/swiglu_activation.hpp`）：
-  - `RunSwiGLU`（24 行起）：`Mins/Maxs` → `Muls(-1)` → `Exp`（83）→ `Adds(1)`（84）→ `Div`（86/90）→ `Mul(up)`。
-- 分派（`.../epilogue/block_epilogue_activation_mx_quant.hpp:340-347`）：
-  - GELU 在 `TopkWeightsPrefetch && TileM==128 && TileN==256 && !IsInterleaved_ && geluTable_ != nullptr` 时走 LUT（343），否则走向量 erf（347）。
+### 4.2 Dispatch 输入与 AIV0 权重展开
 
-**数据证据**
+`PublishGmm1TileReady` 在行数据可见后更新 `flagDispatchToGmm1Ptr`。`WaitForGmm1InputReady` 等待当前 M 组的行数达标，记录为 `AIC_GMM1_WAIT`。另一个并行任务由 AIV0 执行，调用链为 `Gmm1ExecA8W4 → RunGmm1CatlassTiles → Gmm1Aiv0PrologueA8W4 → Dequantize`。权重展开可在复用 L1 B 槽时等待 AIC，slice 结束还要收回缓冲。Dispatch 供数延迟可以同时拉长两个核的 span。[Dispatch 发布](../experiments/megamoe/csrc/kernels/mega_moe/stage/mega_moe_token_dispatch.hpp) · [GMM1 消费](../experiments/megamoe/csrc/kernels/mega_moe_common/stage/mega_moe_gmm1_activation.hpp) · [AIV0 缓冲归还](../experiments/megamoe/csrc/kernels/mega_moe/catlass_gmm/mega_moe_grouped_matmul.hpp)
 
-- 单 tile 51.92 µs vs 5.93 µs（8.75×）。
-- GELU 每核 11 次 vs SwiGLU 21 次（GELU 单投影，N 减半）。
-- GELU `AIV_SWIGLU_WAIT` = 0；SwiGLU 有 21 次 × 4.43 µs 等待。→ GELU 的 51.92 µs 基本全是计算。
+### 4.3 Dispatch 搬运与调度
 
-**结论**：这一项是真正的激活函数成本，优化点在 erf 近似或 LUT Gather 合并/预展开。
+原 EP16 MTE early 路径按行搬运对齐后的整个权重列表，K=25 时增加 128 B。消费端需等待 MTE2 并提取所选权重。AIV1 也负责任务调度，ready 的激活或 Combine 可以推迟下一次 Dispatch。常规 slice 的 `AIV_DISPATCH` 从恢复专家 prefix 后开始；环形 workspace 路径将首个 wave 合并为一个 Dispatch span。两种调度的 50 和 46 次记录不能直接按相同工作量比较。[权重载荷](../experiments/megamoe/csrc/forward.cpp) · [Dispatch 与 AIV1 调度](../experiments/megamoe/csrc/kernels/mega_moe/mega_moe_wave_a8w4.hpp)
 
----
+## 5. 验证优先级
 
-### 4.2 `AIV_GMM1_PROLOGUE`：early-weighting 的 prefetch 路径（高置信）
+在进程创建 MTE plan 之前设置 `DEEPEP_MEGAMOE_MTE_GELU_IMPL`。默认 `auto` 在本次窗口的 UB 布局允许时使用已校准的查表，`erf` 走向量 erf，`lut` 要求查表可用。分别在两次独立运行中使用 `lut`、`erf`，可以固定 GELU early 的权重、路由和 tile 形状。主窗和尾窗各自保有查表，临时 workspace 可继续共享。运行结束后，`resources.json` 中的 `mte_gelu_lut_words` 和有尾窗时的 `mte_tail_gelu_lut_words` 给出各自实际传给内核的表长，0 表示使用 erf。
 
-**代码证据**
+EP16 early Dispatch 现在保留源行的完整 stride，单次 DMA 截止在所选 slot 所在的 32 B 块末尾。K=25 时，slot 0–7、8–15、16–23、24 分别少读 96、64、32、0 B。按各 slot 等频计算得到平均 61.44 B/路由行。MTE 在等待标量提取权重前提交 token 和 scale 写出，metadata 写出仍依赖选中权重就绪。节省的读取字节数由布局推得，流水重叠和端到端收益待测。
 
-- timer span：`experiments/megamoe/csrc/kernels/mega_moe/mega_moe_wave_a8w4.hpp:212-226`，AIV0 的 `RunGmm1A8W4` 外包 `AIV_GMM1_PROLOGUE`。
-- prefetch 分支：`.../mega_moe_common/stage/mega_moe_gmm1_activation.hpp`
-  - `Gmm1Aiv0PrefetchEpilogueGeneric`（653 行起）：每 tile 先 `WaitGmm1TileStatus`（664），再 `Gmm1Aiv0PrefetchEpilogueTileGeneric` 从 GM 读。
-  - `Gmm1Aiv0EpilogueGeneric`（679 行起）：非 prefetch，直接消费 AIC 的 UB tile。
-  - 分派在 772/776 行：`TopkWeightsPrefetch` 为 true 走前者，否则走后者。
-- tile 粒度：`.../mega_moe/mega_moe_arch35.hpp:195`
-  `EPILOGUE_TILE_M = TopkWeightsPrefetch ? L1_TILE_M_128 : L1_TILE_M_256;`
-- 单投影：`.../mega_moe_common/common/mega_moe_constants.hpp:106-110`
-  `ActivationFactor(GELU)=ACTIVATION_N_SINGLE`，其他 `ACTIVATION_N_HALF`。
+`timer_breakdown.json` 的 `dispatch_input_wait_by_rows` 按 expert 和输入行段汇总 AIC 等待。首个消费者观察到 ready 的时间以本 rank 第一段 Dispatch 开始为原点。未记录发布端最后一次行计数更新的精确时刻。对最后完成的 AIC 核组，可以结合 `wait_prologue_overlap_us`、`dispatch_span_mean_us` 与 `dispatch_gap_mean_us` 区分同时发生的等待和两次 Dispatch 之间的调度间隙。
 
-**数据证据**
-
-- 每核调用次数相同（50），单次 26.89 µs vs 8.18 µs（3.29×）→ 是单次 prefetch 成本，不是次数。
-- 连带 `AIC_GMM1_WAIT` 1176.9 µs vs 42.1 µs（27.9×）：AIC 在等 AIV0 把 tile 准备好。
-
-**结论**：这一项的主因是 `topk_weights_type=1` 选择的 GM prefetch epilogue + 反量化，以及 `EPILOGUE_TILE_M=128` 带来的更细 tile；**不是 GELU 数学**。验证方式见第 6 节。
-
----
-
-### 4.3 `AIV_DISPATCH`：共核调度与反压（中高置信）
-
-**代码证据**
-
-- timer span：`.../mega_moe/mega_moe_wave_a8w4.hpp:245-287`，包住 `ReloadDispatchCumsumRange` + `DispatchWaveRange`。
-- dispatch 逻辑本身与激活函数无关；AIV 通信核同时承担 Dispatch、Activation、Combine。
-
-**数据证据**
-
-- 每核次数 50 vs 46（+9%），但单次 17.16 µs vs 7.28 µs（2.36×）→ 次数解释不了。
-- 同核 `AIV_COMBINE` 也变慢（11.08 vs 7.54 µs），`AIC_GMM2_WAIT` 变慢（7.30 vs 4.31 µs）→ 全链路被激活/prologue 拖慢。
-- EP32 上 Dispatch 掩盖率反而更高（68.13% vs 62.50%），说明 dispatch 的“慢”更多是 envelope 拉长，不是 dispatch 算法退化。
-
-**结论**：`AIV_DISPATCH` 的变慢是“更长激活 + 更多 slice + AIV 共核”造成的 span 内等待，不是 dispatch 代码差异。不要直接优化 dispatch，应先缩短激活/prologue。
-
----
-
-### 4.4 连带效应：Combine 与 GMM2
-
-- `AIV_COMBINE` 553.9 vs 376.9 µs（1.47×），EP32 Combine 掩盖率 -16.76 pp。
-- `AIC_GMM2_WAIT` 211.6 vs 125.0 µs（1.69×）。
-- 解释：GELU 侧 GMM1 前置与激活占用 AIV 更久，GMM2/Combine 的启动被推迟，通信 envelope 变长，掩盖率下降。
-
----
-
-## 5. 代码证据索引（可直接跳转）
-
-| 主题 | 文件:行 |
-|---|---|
-| GELU erf | `experiments/megamoe/csrc/kernels/mega_moe_common/epilogue/activation/activation_common.hpp:83-92` |
-| GELU LUT 双 Gather | `.../activation_common.hpp:115-136`（Gather 在 129、131） |
-| GELU 主循环 | `.../activation_common.hpp:139` |
-| SwiGLU Exp/Div | `experiments/megamoe/csrc/kernels/mega_moe/epilogue/activation/swiglu_activation.hpp:24,83-90` |
-| 激活分派 / LUT 条件 | `experiments/megamoe/csrc/kernels/mega_moe/epilogue/block_epilogue_activation_mx_quant.hpp:340-347` |
-| EPILOGUE_TILE_M | `experiments/megamoe/csrc/kernels/mega_moe/mega_moe_arch35.hpp:195` |
-| ActivationFactor | `experiments/megamoe/csrc/kernels/mega_moe_common/common/mega_moe_constants.hpp:106-110` |
-| GMM1 prologue timer | `experiments/megamoe/csrc/kernels/mega_moe/mega_moe_wave_a8w4.hpp:212-226` |
-| Dispatch timer | `.../mega_moe_wave_a8w4.hpp:245-287` |
-| prefetch epilogue | `.../mega_moe_common/stage/mega_moe_gmm1_activation.hpp:653-677` |
-| 非 prefetch epilogue | `.../mega_moe_gmm1_activation.hpp:679` |
-| prefetch 分支选择 | `.../mega_moe_gmm1_activation.hpp:772-776` |
-| `AIV_SWIGLU_WAIT` scope | `.../mega_moe_gmm1_activation.hpp:642-651` |
-| `AIV_SWIGLU` tile timer | `.../mega_moe_gmm1_activation.hpp:796,817` |
-
----
-
-## 6. 混淆变量与验证矩阵
-
-当前对比 **GELU early vs SwiGLU late** 同时改变：
-
-1. 激活函数（GELU vs SwiGLU）
-2. 加权位置（early `topk_weights_type=1` vs late `0`）
-3. epilogue 路径（GM prefetch vs UB 直读）与 tile M（128 vs 256）
-
-要拆开归因，必须补以下控制变量实验（同 EP、同量化、同规格、同 build）：
-
-| 对比 | 隔离变量 | 预期 |
+| 实验 | 固定条件 | 观察指标 |
 |---|---|---|
-| GELU late vs SwiGLU late（都 `type=0`） | 纯激活函数 | `AIV_SWIGLU` 仍显著更高；`AIV_GMM1_PROLOGUE` 接近 |
-| GELU early vs GELU late（都 GELU） | early-weighting / prefetch | `AIV_GMM1_PROLOGUE`、`AIC_GMM1_WAIT` 显著下降 |
-| SwiGLU early vs SwiGLU late | 同上，交叉验证 | 同上方向 |
-| GELU early vs SwiGLU early（都 `type=1`） | 激活函数（在 prefetch 路径下） | 隔离出 prefetch 下的 GELU 成本 |
+| GELU LUT / erf | 同一 EP16 GELU early、有效 M×N、输入、权重和路由 | 全窗及尾窗 golden，epilogue ns/有效输出元素，关闭 timer 的全 batch token/s |
+| early Dispatch 优化前后 | 同一 EP16 GELU early、物理窗与路由行 | 每行搬运耗时、相邻 Dispatch 间隔、同 expert/M 组的输入等待、无 timer 的全 batch token/s |
+| activation × weighting 四组 | 同一 build、EP16、W4A8、物理窗、路由及 seed；核对各 manifest | 比较完整路径，并记录实际 gate/up 融合、tile 宽度、wave 预算与 workspace 调度 |
 
-> 在补齐之前，任何“GELU 比 SwiGLU 慢 N 倍”的表述都应注明是 early/late 组合效应。
+按 L01 默认 balanced 路由，256-token 首窗内每个源 rank 给每个专家分配 8 行，16 个源合计 128 行。early 的 M128 子块一次即可处理这个专家。若改测更大的窗口或偏斜路由，先统计超过 128 行的 tile 占比，再评估 UB 容量、LUT 特化和 GMM2 ready 计数。[L01 路由](../experiments/megamoe/python/deep_ep_experimental/megamoe/benchmark.py)
 
----
+## 6. 数据边界
 
-## 7. 优化建议（按证据强度排序）
-
-1. **确认 LUT 是否命中**：LUT 需要 `TopkWeightsPrefetch && TileM==128 && TileN==256 && !IsInterleaved_ && geluTable_ != nullptr`。若 `geluTable_` 为空会退回 erf 级数；若命中，两次 `Gather` 是热点，可考虑页基址合并、预展开或更低成本的 erf 近似。
-2. **评估 GELU early 的 tile 粒度**：`EPILOGUE_TILE_M=128` 让 prologue 调用更多、AIC 等待更长。若能把 M tile 提到 256，prefetch 开销和 `AIC_GMM1_WAIT` 有希望明显下降。
-3. **缩短激活以缓解 Dispatch/Combine 反压**：`AIV_DISPATCH`/`AIV_COMBINE` 的变慢是共核连带，激活变快后应同步收窄。
-4. **EP32 正式验收前先统一两节点 build**：当前 `f55e4ce1` vs `c5005053`，`native-overlap` 会拒绝；需统一 wheel 并汇总 node1 rank 16–31。
-
----
-
-## 8. 已知坑
-
-1. **不要把跨核 sum 当延迟**：28 核求和会把单核 571 µs 放大成 15.6 ms。
-2. **`AIV_SWIGLU_WAIT` 为 0 不代表没有等待**：GELU early 的等待在 `WaitGmm1TileStatus`，但该 arm 未产生该事件；判断“是否纯计算”要结合 `AIC_GMM1_WAIT` 和 span 形态。
-3. **`AIC_GMM1` 更短不代表 GELU 更快**：GELU 单投影，GMM1 计算量本来就约为一半；要看 GMM window / uncovered。
-4. **EP16 与 EP32 的 Dispatch 方向相反**：EP16 GELU Dispatch 掩盖率更低，EP32 更高；不要用单点外推。
-5. **EP32 诊断值不是验收值**：两节点 build 不一致，正式结论必须统一 wheel 后重跑并汇总全部 timer rank。
-6. **`input_sync_max_us` 在 SwiGLU arm 为 null**：该 arm 未记录 input sync 事件，不能据此说 SwiGLU 没有输入同步。
+1. 跨核 sum 表示累计占用；rank 的可见时长见 §3.1。
+2. EP16 与 EP32 的 Dispatch 掩盖率变化方向相反。EP32 的两个节点使用了不同 build（`f55e4ce1` 与 `c5005053`），正式比较需要统一 wheel/source SHA，并汇总两节点采样 rank 的原始结果。
+3. SwiGLU arm 的 `input_sync_max_us` 为 null，只表示该次 trace 没有记录该事件。
 
 ---

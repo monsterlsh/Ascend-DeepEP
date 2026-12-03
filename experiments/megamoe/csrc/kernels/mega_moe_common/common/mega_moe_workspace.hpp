@@ -116,7 +116,6 @@ HOST_DEVICE bool MteGeluLutFits(const MegaMoeTilingData& t, uint32_t ubBytes)
 }
 
 struct WorkspaceInfo {
-    GM_ADDR geluLutPtr{nullptr};
     GM_ADDR dispatchRevDataPtr;
     GM_ADDR dispatchRevScalePtr;
     GM_ADDR dispatchRevWeightsPtr{nullptr};
@@ -171,8 +170,7 @@ struct WorkspaceInfo {
 private:
     HOST_DEVICE void InitializeWorkspaceLayout(GM_ADDR base, const MegaMoeTilingData* tilingData, uint32_t serverNum)
     {
-        geluLutPtr = tilingData->geluLutWords ? base : nullptr;
-        workspaceSize = Ops::Base::CeilAlign(static_cast<int64_t>(tilingData->geluLutWords) * SIZE_INT_32, ALIGN_512);
+        workspaceSize = 0;
         const int64_t rowCapacity = static_cast<int64_t>(MteWorkspaceRowCapacity(*tilingData));
         dispatchRevDataPtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(

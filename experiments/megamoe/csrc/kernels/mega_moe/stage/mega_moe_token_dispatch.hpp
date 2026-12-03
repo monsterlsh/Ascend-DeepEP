@@ -37,6 +37,9 @@ struct TokenDispatchConfig {
     uint32_t quantScaleAlignBytes;
     uint32_t quantTokenScaleAlignBytes;
     uint32_t ranksPerNode;
+#ifndef DEEPEP_MEGAMOE_ROCE
+    uint32_t partialWeightRowPrefixBytes;
+#endif
     WaveRowMapping waveMapping{};
 };
 
@@ -179,6 +182,10 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
     const auto* input = params.peermemInfo.quantTokenScalePtr;
 #endif
     uint64_t quantWinOffset = input - params.peermemInfo.rankSyncInWorldPtr;
+#ifndef DEEPEP_MEGAMOE_ROCE
+    const bool readWeightPrefix = params.tilingData->epWorldSize == 16U && params.tilingData->topkWeightsPrefetch &&
+                                  params.tilingData->topK > ALIGN_32 / sizeof(float);
+#endif
     return {.maxOutputSize = params.tilingData->maxOutputSize,
             .bufferConfig = params.tilingData->dispatchBufferConfig,
             .routeIndexAlignSize = static_cast<uint64_t>(CalcDispatchRouteIndexAlignSize(params.tilingData)),
@@ -186,7 +193,12 @@ __aicore__ inline TokenDispatchConfig CreateTokenDispatchConfig(const Params& pa
             .quantTokenAlignBytes = quantProcessConfig.quantTokenAlignBytes,
             .quantScaleAlignBytes = quantProcessConfig.quantScaleAlignBytes,
             .quantTokenScaleAlignBytes = quantProcessConfig.quantTokenScaleAlignBytes,
-            .ranksPerNode = params.tilingData->dispatchRanksPerNode};
+            .ranksPerNode = params.tilingData->dispatchRanksPerNode,
+#ifndef DEEPEP_MEGAMOE_ROCE
+            .partialWeightRowPrefixBytes =
+                readWeightPrefix ? quantProcessConfig.quantTokenAlignBytes + quantProcessConfig.quantScaleAlignBytes : 0U,
+#endif
+    };
 }
 
 template <typename ActivationType>
@@ -226,7 +238,9 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
 #endif
     TEventID eventId = static_cast<TEventID>(bufferIdx);
     auto copyTmpTensor = GetDispatchCopyBuffer(context, scratch, bufferIdx);
-    int32_t tokenIndex = topkIndex / static_cast<int32_t>(params.tilingData->topK);
+    const int32_t topK = static_cast<int32_t>(params.tilingData->topK);
+    const int32_t tokenIndex = topkIndex / topK;
+    const int32_t topkSlot = topkIndex % topK;
     if constexpr (IsBufferReuse) {
         WaitFlag<AscendC::HardEvent::MTE3_MTE2>(eventId);
     }
@@ -241,11 +255,22 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
         const uint32_t rowOffset = tokenIndex * packets * RAIL_PACKET_BYTES;
         DataCopy(copyTmpTensor, remoteRankGlobalTensor[rowOffset],
                  DataCopyParams{static_cast<uint16_t>(packets), 15U, 1U, 0U});
-    } else
-#endif
-    {
+    } else {
         DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], context.quantTokenScaleAlignBytes);
     }
+#else
+    uint32_t copyBytes = context.quantTokenScaleAlignBytes;
+    if constexpr (TopkWeightsPrefetch) {
+        if (context.partialWeightRowPrefixBytes != 0U) {
+            // The consumer reads one FP32 weight. Keep the full row stride and
+            // stop this DMA at the 32-byte block containing the selected slot.
+            constexpr uint32_t weightsPerBlock = ALIGN_32 / sizeof(float);
+            const uint32_t weightBlocks = static_cast<uint32_t>(topkSlot) / weightsPerBlock + 1U;
+            copyBytes = context.partialWeightRowPrefixBytes + weightBlocks * ALIGN_32;
+        }
+    }
+    DataCopy(copyTmpTensor, remoteRankGlobalTensor[remoteCopyOffset], copyBytes);
+#endif
 #endif
     SetFlag<AscendC::HardEvent::MTE2_MTE3>(eventId);
 
@@ -254,8 +279,7 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     }
     scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(RANK_ID, remoteRankIdx);
     scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(TOKEN_ID, tokenIndex);
-    scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(
-        TOPK_INDEX, topkIndex % static_cast<int32_t>(params.tilingData->topK));
+    scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(TOPK_INDEX, topkSlot);
 #ifdef DEEPEP_EP32_DIRECT96
     scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(
         Direct96::returnWord, Direct96::PackReturn(remoteRankIdx, topkIndex));
@@ -305,6 +329,14 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     auto tokenScaleBuffer = GetDispatchCopyBuffer(context, scratch, bufferIdx);
     LocalTensor<QuantScaleType> scaleBuffer =
         tokenScaleBuffer[context.quantTokenAlignBytes].template ReinterpretCast<QuantScaleType>();
+    const uint32_t tokenBytes = scratch.revTokenElemCnt * sizeof(ActivationType);
+#ifndef DEEPEP_MEGAMOE_ROCE
+    // MTE3 can write the payload while the scalar pipe extracts the route weight.
+    DataCopyPad(tokenRevGlobalTensor[storageCopyIdx * tokenBytes], tokenScaleBuffer,
+                DataCopyExtParams{1, tokenBytes, 0U, 0U, 0U});
+    DataCopyPad(scaleRevGlobalTensor[storageCopyIdx * scratch.revScaleElemCnt], scaleBuffer,
+                {1, static_cast<uint16_t>(scratch.revScaleElemCnt * sizeof(QuantScaleType)), 0U, 0U, 0U});
+#endif
     if constexpr (TopkWeightsPrefetch) {
         WaitFlag<AscendC::HardEvent::MTE2_S>(eventId);
         uint32_t weightOffsetInUb = context.quantTokenAlignBytes + context.quantScaleAlignBytes;
@@ -314,10 +346,11 @@ __aicore__ inline void StoreDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
         scratch.metaInfoTensor[bufferIdx * INT32_PER_256B].SetValue(WEIGHT_INDEX, weightBits);
         SetFlag<AscendC::HardEvent::S_MTE3>(eventId);
     }
-    const uint32_t tokenBytes = scratch.revTokenElemCnt * sizeof(ActivationType);
+#ifdef DEEPEP_MEGAMOE_ROCE
     StorePulledField<false>(tokenRevGlobalTensor[storageCopyIdx * tokenBytes], tokenScaleBuffer, tokenBytes);
     StorePulledField<true>(scaleRevGlobalTensor[storageCopyIdx * scratch.revScaleElemCnt], scaleBuffer,
                            scratch.revScaleElemCnt);
+#endif
     WaitFlag<AscendC::HardEvent::S_MTE3>(eventId);
     DataCopy(metaInfoGlobalTensor[storageCopyIdx * INT32_PER_256B], scratch.metaInfoTensor[bufferIdx * INT32_PER_256B],
              INT32_PER_256B);

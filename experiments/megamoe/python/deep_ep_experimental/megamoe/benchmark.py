@@ -941,6 +941,11 @@ def _run(args, config, group, monitors):
                 _export_mte_timer(args.output_dir, bs, rank, group, timer)
             del timer
         del prefix
+        if buffer._backend_name == "mte" and activation_name == "gelu":
+            # Read the prepared launch tilings after forward, including an independently planned tail.
+            resources["mte_gelu_lut_words"] = buffer._plan.mte_gelu_lut_words
+            if windows_by_bs[bs] > 1 and bs % buffer.window_tokens:
+                resources["mte_tail_gelu_lut_words"] = buffer._tail_plan.mte_gelu_lut_words
         device_free, device_total = torch.npu.mem_get_info(torch.npu.current_device())
         resources.update(
             torch_peak_allocated_bytes=torch.npu.max_memory_allocated(),

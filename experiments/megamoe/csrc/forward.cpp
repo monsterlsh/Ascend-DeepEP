@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <unordered_map>
@@ -626,7 +627,6 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
       world_(world),
       max_tokens_(max_tokens),
       shared_experts_(shared_experts),
-      ranks_per_node_(ranks_per_node),
       is_a8w4_(is_a8w4),
       windowed_(windowed),
       timeout_seconds_(timeout_seconds),
@@ -725,23 +725,27 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
                              topk_weights_type_, activation_);
         tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node);
         static_assert(sizeof(MegaMoeTilingData) == 224, "MegaMoE tiling ABI changed");
+        const auto geluImpl = activation_ == "gelu" ? ParseMteGeluImpl(std::getenv("DEEPEP_MEGAMOE_MTE_GELU_IMPL"))
+                                                    : MteGeluImpl::Auto;
+        // MTE prepares separate plans for the main and tail window shapes.
+        const bool fits = MegaMoeImpl::MteGeluLutFits(tiling_, platform_.ub);
         std::vector<uint32_t> calibratedTable;
-        if (MegaMoeImpl::MteGeluLutFits(tiling_, platform_.ub)) {
+        if (geluImpl != MteGeluImpl::Erf && fits) {
             calibratedTable = BuildGeluLookupTable(example, platform_.aic);
-            tiling_.geluLutWords = static_cast<uint16_t>(calibratedTable.size());
         }
-        const MegaMoeImpl::WorkspaceInfo info(nullptr, &tiling_);
-        const int64_t bytes =
-            info.workspaceSize + static_cast<int64_t>(platform_.system_workspace) + kReservedWorkspaceBytes;
-        TORCH_CHECK(bytes > info.workspaceSize, "MegaMoE workspace size overflow");
-        workspace_owner_ = AcquireSharedWorkspace(example, symmetric_address, bytes);
+        calibrated_gelu_words_ = static_cast<uint16_t>(calibratedTable.size());
+        require_gelu_lut_ = geluImpl == MteGeluImpl::Lut;
+        tiling_.geluLutWords = MteGeluWordsForLaunch(calibrated_gelu_words_, fits, require_gelu_lut_);
+        workspace_owner_ =
+            AcquireSharedWorkspace(example, symmetric_address, MteWorkspaceAllocationBytes(tiling_, platform_));
         workspace_ = *workspace_owner_;
-        const size_t lutBytes = tiling_.geluLutWords * sizeof(uint32_t);
+        context_ = torch::empty({Mc2Aclnn::MteContextBytes(tiling_.geluLutWords)}, workspace_.options());
+        const size_t lutBytes = calibratedTable.size() * sizeof(uint32_t);
         if (lutBytes) {
-            ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(workspace_.data_ptr(),
-                                                lutBytes, calibratedTable.data(), lutBytes, ACL_MEMCPY_HOST_TO_DEVICE));
+            auto* table = static_cast<uint8_t*>(context_.data_ptr()) + Mc2Aclnn::MTE_GELU_LUT_OFFSET;
+            ASCEND_DEEPEP_CHECK_ACL(
+                aclrtMemcpy(table, lutBytes, calibratedTable.data(), lutBytes, ACL_MEMCPY_HOST_TO_DEVICE));
         }
-        context_ = torch::empty({static_cast<int64_t>(sizeof(context))}, workspace_.options());
         ASCEND_DEEPEP_CHECK_ACL(
             aclrtMemcpy(context_.data_ptr(), sizeof(context), &context, sizeof(context), ACL_MEMCPY_HOST_TO_DEVICE));
     } else if (windowed_) {
@@ -955,17 +959,17 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
                 aclrtMemsetAsync(timer->data_ptr(), timer->nbytes(), 0, timer->nbytes(), stream.stream()));
         }
     } else if (!ep32_) {
-        if (topk_ids.scalar_type() == torch::kInt64) {
-            topk_ids = topk_ids.to(torch::kInt32);
+        if (topk_ids.scalar_type() == torch::kInt64) topk_ids = topk_ids.to(torch::kInt32);
+        if (bs != tiling_.bs) {
+            auto next = MakeTiling(bs, h, hidden, topk_, experts_, world_, max_tokens_, 0, is_a8w4_, shared_experts_,
+                                   platform_, topk_weights_type_, activation_);
+            next.geluLutWords = MteGeluWordsForLaunch(
+                calibrated_gelu_words_, MegaMoeImpl::MteGeluLutFits(next, platform_.ub), require_gelu_lut_);
+            next.dispatchRanksPerNode = tiling_.dispatchRanksPerNode;
+            next.clampLimit = tiling_.clampLimit;
+            tiling_ = next;
         }
-        // Workspace/context capacity was prepared for max_tokens_. Recompute
-        // only BS-dependent scheduling fields on the host for this launch.
-        tiling_ = MakeTiling(bs, h, hidden, topk_, experts_, world_, max_tokens_, 0, is_a8w4_, shared_experts_,
-                             platform_, topk_weights_type_, activation_);
-        tiling_.dispatchRanksPerNode = static_cast<uint32_t>(ranks_per_node_);
     }
-    tiling_.clampLimit = std::min(activation_clamp, std::numeric_limits<float>::max());
-    // Common dispatch stage; only the device argument representation differs.
     auto ptr = [](const torch::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
     auto opt = [&](const c10::optional<torch::Tensor>& t) { return t ? ptr(*t) : nullptr; };
     MteLaunchArgs mte{};
@@ -1035,6 +1039,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
         }
         urma_args = &args;
     } else {
+        // MTE plans are bound to physical BS. The prepared tiling includes this window's LUT.
         mte = {is_a8w4_,
                ep32_ ? nullptr : ptr(context_),
                ptr(x),
@@ -1165,12 +1170,9 @@ int64_t mte_plan_bytes(int64_t world, int64_t experts, int64_t tokens, int64_t c
     const auto platform = GetPlatformInfo();
     auto tiling = MakeTiling(tokens, hidden, intermediate * (gelu ? 1 : 2), topk, experts, world, capacity,
                              0, w4, shared_experts, platform, weight_mode, activation);
-    if (gelu && w4 && shared_experts == 0) {
-        // A different tail can pass the UB guard even when the current shape misses it.
-        // Budget the largest calibrated table for any tail at this capacity.
-        tiling.geluLutWords = static_cast<uint16_t>(MegaMoeImpl::MTE_GELU_LUT_WORD_CAPACITY);
-    }
-    return MteWorkspaceAllocationBytes(tiling, platform) + sizeof(Mc2Aclnn::Mc2MoeContext);
+    const uint16_t maxLutWords = gelu && w4 && shared_experts == 0 && weight_mode == 1
+                                     ? MegaMoeImpl::MTE_GELU_LUT_WORD_CAPACITY : 0;
+    return MteWorkspaceAllocationBytes(tiling, platform) + Mc2Aclnn::MteContextBytes(maxLutWords);
 }
 
 int64_t buffer_size(int64_t world, int64_t experts, int64_t tokens, int64_t topk, int64_t hidden,

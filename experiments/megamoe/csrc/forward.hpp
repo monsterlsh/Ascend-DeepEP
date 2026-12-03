@@ -44,6 +44,7 @@ public:
     void ep32_clear();
 
     int64_t workspace_bytes() const;
+    uint16_t mte_gelu_lut_words() const { return backend_ == Backend::Mte && !ep32_ ? tiling_.geluLutWords : 0; }
     uint32_t effective_wave() const;
     bool bf16_decode_active(uint32_t bs = 0) const;
 
@@ -57,9 +58,11 @@ private:
     std::shared_ptr<torch::Tensor> workspace_owner_;
     torch::Tensor workspace_;
     torch::Tensor context_;
+    uint16_t calibrated_gelu_words_ = 0;
+    bool require_gelu_lut_ = false;
     uint64_t ffts_;
     torch::Tensor example_;
-    int64_t intermediate_, topk_, experts_, world_, max_tokens_, shared_experts_, ranks_per_node_;
+    int64_t intermediate_, topk_, experts_, world_, max_tokens_, shared_experts_;
     bool is_a8w4_;
     bool windowed_;
     int64_t timeout_seconds_;

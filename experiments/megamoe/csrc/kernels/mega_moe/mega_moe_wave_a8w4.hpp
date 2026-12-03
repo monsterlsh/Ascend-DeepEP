@@ -1077,8 +1077,10 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     }
 #else
     if constexpr (g_coreType == AIV && TopkWeightsPrefetch && !FuseGateUp) {
-        if (GetSubBlockIdx() == 1U && tokenDispatchScratch_.ubEndBytes <= MTE_GELU_LUT_UB_BEGIN) {
-            epilogueOp_.LoadGeluTable(params_.workspaceInfo.geluLutPtr, params_.tilingData->geluLutWords);
+        if (GetSubBlockIdx() == 1U && params_.tilingData->geluLutWords &&
+            tokenDispatchScratch_.ubEndBytes <= MTE_GELU_LUT_UB_BEGIN) {
+            auto table = reinterpret_cast<GM_ADDR>(this->mc2Context_) + Mc2Aclnn::MTE_GELU_LUT_OFFSET;
+            epilogueOp_.LoadGeluTable(table, params_.tilingData->geluLutWords);
         }
     }
     SelectWaveStorage();
